@@ -1,711 +1,340 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
-import time
 import numpy as np
-from dataclasses import dataclass
-from pathlib import Path
-from enum import IntEnum
-import json
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QHeaderView, QLabel, QTableWidget, QTableWidgetItem
 
-import pyqtgraph as pg
+from NoveldaUtils.plotui import theme as th
+from NoveldaUtils.plotui.base import PlotterBase, format_vec, lim_vec, radar_source_rows
+from NoveldaUtils.plotui.fan import INTERPOLATED, SECTORS
+from NoveldaUtils.plotui.maps import FAN, Axis, MapGrid
+from NoveldaUtils.plotui.plots import LinePlot, TileGrid
+from NoveldaUtils.plotui.widgets import Card, InfoTable, RangeEdit, Segmented, SliceChips, switch_row
 
-from pyqtgraph.Qt.QtWidgets import (
-    QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QLineEdit,
-    QPushButton, QApplication, QCheckBox, QDialog, QFileDialog
-    )
-from pyqtgraph.Qt.QtGui import QDoubleValidator, QIcon, QImage, QPalette, QColor
-import pyqtgraph.Qt.QtCore as QtCore
+from RadarDirectBeamPlot.radardirectbeam_data import RadarDirectBeamData, RadarDirectBeamParams
 
-from RadarDirectBeamPlot.RadarDirectBeamPlotui import Ui_multiRangeDoppWin
-from RadarDirectBeamPlot.xy_beam_plotw import XYBeamPlotWidget
+THRESHOLD_KEY = "threshold"
+# drawn power of the fan where it is below the threshold, the lowest color
+BELOW_THRESHOLD_DB = -200.0
 
-from BasebandPlotter.xy_plot_widget import XY2DPlotWidget
-from MultiRangeDopplerPlotter.add_plot_dialog import AddPlotDialog
-from RadarDirectBeamPlot.ThresholdPickerDialog import PickThreshDialog
 
-@dataclass
-class RadarDirectBeamData:
-    power_beam_data: np.ndarray
-    timestamp      : float
-    seq_num        : int
+class RadarDirectBeamPlotter(PlotterBase):
+    """The beams of the beamforming as a fan seen from above, a range profile per chosen beam
+    with the detection threshold, and an angle profile per chosen range. A click on the fan
+    chooses the beam and the range of the profiles."""
 
-class KeyPressFilter(QtCore.QObject):
-    def __init__(self, callback):
-        super().__init__()
-        self._callback = callback
+    title = "RadarDirect Beamforming"
+    settings_name = "RadarDirectBeamforming"
+    params_class = RadarDirectBeamParams
 
-    def eventFilter(self, obj, event: pg.QtGui.QKeyEvent):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.angles = np.zeros(0)
+        self.range_vec: np.ndarray = None
+        self.angle_slices: list[int] = []
+        self.range_slices: list[int] = []
+        self.threshold: np.ndarray = None
+        self.shown: RadarDirectBeamData = None
+        self._masked: np.ndarray = None
 
-        if event.type() == QtCore.QEvent.KeyPress:
-            fw = QApplication.focusWidget()
-            if isinstance(fw, QLineEdit) and event.key() in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right):
-                return False  # do not handle; let the line edit move the caret
-            return self._callback(event)
+    # ---------------------------------------------------------------------- ui
 
-        return False
+    def build_ui(self):
+        self.fan_mode = self.pref("fan_mode", INTERPOLATED)
+        self.flipped = self.pref("flipped", False)
+        self.show_beams = self.pref("beams", True)
+        self.apply_threshold = self.pref("threshold_on_fan", True)
 
-class PlotMainWin(QMainWindow):
+        self.fan_grid = MapGrid(self.cmap, (-60.0, 20.0))
+        self.profiles = TileGrid()
+        self.range_plot = LinePlot("Range profile", "Range", "m", "Power", "dB", x_fmt="{:.3f}", index_name="bin")
+        self.angle_plot = LinePlot("Angle profile", "Angle", "°", "Power", "dB", x_fmt="{:.1f}")
+        self.profiles.set_tiles([self.range_plot, self.angle_plot], 2)
+        self.win.plot_lay.addWidget(self.fan_grid, 3)
+        self.win.plot_lay.addWidget(self.profiles, 2)
 
-    def __init__(self, on_close_func):
-        self.on_close_func = on_close_func
-        super().__init__()
+        slices = self.win.add_card(Card("Profiles"))
+        self.angle_chips = SliceChips("°", 1, max_slices=8, colored=True)
+        self.angle_chips.changed.connect(self._angle_slices_changed)
+        slices.add_row("Beams", self.angle_chips, "A line per beam in the range profile")
+        self.range_chips = SliceChips("m", 2, max_slices=8, colored=True)
+        self.range_chips.changed.connect(self._range_slices_changed)
+        slices.add_row("Ranges", self.range_chips, "A line per range in the angle profile")
+        hint = QLabel("Click the fan to choose the beam and the range, Shift+click adds them")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        slices.add_widget(hint)
 
-        icon_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "cropped-NOVELDA-icon-192x192.png"
+        card = self.win.add_card(Card("Display"))
+        self.fan_seg = Segmented([(INTERPOLATED, "Interpolated"), (SECTORS, "Beam sectors")], self.fan_mode)
+        self.fan_seg.changed.connect(self._fan_mode_changed)
+        card.add_row("Fan", self.fan_seg, "Interpolate between the beams, or one sector per beam")
+        row, self.beams_sw = switch_row("Show the beam directions", self.show_beams)
+        self.beams_sw.toggled.connect(self._beams_changed)
+        card.add_widget(row)
+        row, self.flip_sw = switch_row("Seen from the radar", self.flipped,
+                                       "Turns the fan upside down, left and right swap")
+        self.flip_sw.toggled.connect(self._flip_changed)
+        card.add_widget(row)
+        card.add_row("Colors", self.colormap_box(self.fan_grid.set_colormap))
+        self.levels_edit = RangeEdit("dB", 1, 5.0)
+        self.levels_edit.changed.connect(self.fan_grid.set_levels)
+        self.fan_grid.colorbar.levels_changed.connect(lambda lo, hi: self.levels_edit.set_values(lo, hi))
+        card.add_row("Fan colors", self.levels_edit, "The power range of the colors, also by dragging the color bar")
+        self.range_edit = RangeEdit("m", 2, 0.5)
+        self.range_edit.changed.connect(self.range_plot.set_x_range)
+        card.add_row("Range", self.range_edit)
+        self.angle_edit = RangeEdit("°", 1, 5.0)
+        self.angle_edit.changed.connect(self.angle_plot.set_x_range)
+        card.add_row("Angle", self.angle_edit)
+        self.power_edit = RangeEdit("dB", 1, 5.0)
+        self.power_edit.changed.connect(self._power_changed)
+        card.add_row("Power", self.power_edit)
+        card.add_buttons(("Reset view", self.reset_view))
 
-        icon = QIcon(str(icon_fp))
-        self.setWindowIcon(icon)
-        
+        thr = self.win.add_card(Card("Threshold"))
+        row, self.thr_sw = switch_row("Hide the fan below it", self.apply_threshold,
+                                      "Draws the parts of the fan below the threshold in the lowest color")
+        self.thr_sw.toggled.connect(self._threshold_switch)
+        thr.add_widget(row)
+        self.thr_table = QTableWidget(0, 2)
+        self.thr_table.setHorizontalHeaderLabels(["Range (m)", "Power (dB)"])
+        self.thr_table.verticalHeader().setVisible(False)
+        self.thr_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.thr_table.setMinimumHeight(120)
+        self.thr_table.itemChanged.connect(self._threshold_edited)
+        thr.add_widget(self.thr_table)
+        thr.add_buttons(("Add point", self._add_threshold_row), ("Remove point", self._remove_threshold_row))
 
-    def closeEvent(self, event):
-        self.on_close_func()
-        event.accept()
+        info = self.win.add_card(Card("Beamforming"))
+        self.info_table = InfoTable()
+        info.add_widget(self.info_table)
+        radar = self.win.add_card(Card("Radar"))
+        self.radar_table = InfoTable()
+        radar.add_widget(self.radar_table)
 
-class LimitEditLineHelper:
-    def __init__(self, ledit_min: QLineEdit, ledit_max: QLineEdit, default_min, default_max, validator, callback_func):
-        self.ledit_min = ledit_min
-        self.ledit_max = ledit_max
-        self.default_min = default_min
-        self.default_max = default_max
-        self.validator = validator
-        self.callback_func = callback_func
-        self.ledit_min.setValidator(validator)
-        self.ledit_max.setValidator(validator)
+    def help_plot_section(self):
+        return [("Click fan", "Profiles of this beam and range"), ("Shift+click", "Add the beam and range"),
+                ("Wheel", "Zoom"), ("Drag", "Move"), ("Click profile", "Pin a marker"),
+                ("A  D", "Move the pinned marker")]
 
-        self.last_min_valid_text = str(default_min)
-        self.last_max_valid_text = str(default_max)
+    # ------------------------------------------------------------------ params
 
-        self.ledit_min.returnPressed.connect(self.val_edited)
-        self.ledit_max.returnPressed.connect(self.val_edited)
+    def on_params(self, params: RadarDirectBeamParams):
+        self.angles = np.asarray(params.azBeamAngles, dtype=float).ravel()
+        self.levels_edit.set_defaults(*lim_vec(params.ColorMapRange, (-60.0, 20.0)))
+        self.fan_grid.set_levels(*self.levels_edit.values())
+        self.power_edit.set_defaults(*lim_vec(params.PowerLimVec, (-80.0, 30.0)))
+        self._set_threshold_rows(np.ravel(params.ThresholdAtRanges), np.ravel(params.ThresholdValues))
+        coeff = params.DCEstimationSmoothCoeff
+        self.info_table.set_rows([("azBeamAngles", format_vec(self.angles)),
+                                  ("BeamSectorWidthDeg", f"{params.BeamSectorWidthDeg:g}"),
+                                  ("DCEstimationSmoothCoeff", None if coeff is None else f"{coeff:g}")])
+        self.radar_table.set_rows(radar_source_rows(params))
+        single = self.angles.size <= 1
+        self.angle_plot.setVisible(not single)
+        self.angle_edit.setEnabled(not single)
+        self.range_chips.setEnabled(not single)
 
-        self.ledit_min.setText(self.last_min_valid_text)
-        self.ledit_max.setText(self.last_max_valid_text)
+    def waiting_hint(self) -> str:
+        return "The beams come with every radar frame"
 
-    def val_edited(self):
+    def frame_bytes(self, frame: RadarDirectBeamData) -> int:
+        return frame.power_beam_data.nbytes
 
-        if self.ledit_min.text() != self.last_min_valid_text or self.ledit_max.text() != self.last_max_valid_text:
-            min_val = float(self.ledit_min.text())
-            max_val = float(self.ledit_max.text())
-            if min_val >= max_val:
-                # revert both
-                self.ledit_min.setText(self.last_min_valid_text)
-                self.ledit_max.setText(self.last_max_valid_text)
-                return
-            self.last_min_valid_text = self.ledit_min.text()
-            self.last_max_valid_text = self.ledit_max.text()
-            self.callback_func(min_val, max_val)
-    
-    def reset(self):
-        mintext = f"{self.default_min:.2f}"
-        maxtext = f"{self.default_max:.2f}"
-        self.ledit_min.setText(mintext)
-        self.ledit_max.setText(maxtext)
-        self.last_min_valid_text = mintext
-        self.last_max_valid_text = maxtext
-        self.callback_func(self.default_min, self.default_max)
+    # ----------------------------------------------------------------- drawing
 
-class RadarDirectBeamPlotter(Ui_multiRangeDoppWin):
+    def _init_axes(self, frame: RadarDirectBeamData):
+        p = self.params
+        num_angles, num_bins = frame.power_beam_data.shape
+        if self.angles.size != num_angles:
+            self.angles = np.arange(num_angles, dtype=float)
+        offset = p.RangeOffset if p.RangeOffset is not None else 0.0
+        length = p.BinLength if p.BinLength is not None else 1.0
+        # range of bin i is RangeOffset + i*BinLength
+        self.range_vec = np.arange(num_bins) * length + offset
+        fan = dict(angles_deg=self.angles, num_range_bins=num_bins, range_offset=offset, bin_length=length,
+                   sector_width_deg=p.BeamSectorWidthDeg)
+        dummy = Axis("Angle", "°", self.angles)
+        self.fan_grid.configure([(("fan",), "Beams seen from above")], dummy,
+                                Axis("Range", "m", self.range_vec), 1, FAN, fan)
+        self.fan_tile = self.fan_grid.tiles[("fan",)]
+        self.fan_tile.set_mode(self.fan_mode)
+        self.fan_tile.set_flipped(self.flipped)
+        self.fan_tile.show_beams(self.show_beams)
+        self.fan_tile.clicked.connect(self._fan_clicked)
+        self.fan_grid.set_levels(*self.levels_edit.values())
+        self.fan_grid.set_colormap(self.cmap)
 
-    def __init__(self, shm_on_exit=None):
-        self.plot = None
-        self.plot_linear_scale: bool       = False
-        self.shm_on_exit = shm_on_exit
+        self.range_edit.set_defaults(*lim_vec(p.RangeLimVec, (max(0.0, float(self.range_vec[0])),
+                                                              float(self.range_vec[-1]))))
+        self.angle_edit.set_defaults(*lim_vec(p.AngleLimVec, (float(self.angles.min()) - 5,
+                                                              float(self.angles.max()) + 5)))
+        self.range_plot.set_x_range(*self.range_edit.values())
+        self.angle_plot.set_x_range(*self.angle_edit.values())
+        self._power_changed(*self.power_edit.values())
 
-        self.range_axis_values: np.ndarray = None
-        self.doppler_axis_values: np.ndarray = None
-        self.power_lim_vec: np.ndarray = None
-        
-        self.rd_plot_data: RadarDirectBeamData = None
+        self.angle_chips.set_axis(self.angles, [int(np.abs(self.angles - a).argmin()) for a in np.ravel(p.AngleSlicesToPlot)])
+        self.range_chips.set_axis(self.range_vec, [int(np.abs(self.range_vec - r).argmin())
+                                                   for r in np.ravel(p.RangeSlicesToPlot)])
+        self.angle_slices = list(self.angle_chips.indices)
+        self.range_slices = list(self.range_chips.indices)
+        self.range_plot.add_series(THRESHOLD_KEY, "Threshold", th.THRESHOLD, width=1.5, style=Qt.DashLine, z=5)
+        self._update_slice_series()
+        self._threshold_edited()
 
-        self.app = None
-        self.initialized = False
-
-        self._key_filter = None
-        self.mwin = None
-
-        self.num_saved_frames = 10_000
-
-        self.paused = False
-        self.curr_data_frame_inx = 0
-        self.curr_label_frame_max = 0
-
-        self.first_setup_dict = None
-        self.first_timestamp = None
-        self.is_live = True
-
-        # timestamp received : RDRawPlotData
-        self.rd_plot_data_buffer: list[RadarDirectBeamData] = []
-
-        self.num_bins_range = 0
-
-        self.limits_ledit_text: dict[QLineEdit, str] = {}
-
-        self.const_range_start = None
-
-        self.is_single_angle = False
-
-        self.frame_received_counter = 0
-        self.frame_dropped_counter = 0
-
-        self._thresh_line_key = -1
-
-        self._angle_slices = []
-        self._range_slices = []
-
-        self.color_map_range = np.array([-60.0, 20.0])
-        self.beam_sector_width_deg = 20.0
-
-        self._buff_for_beam_thresh: np.ndarray = None
-        
-        from PySide6.QtCore import QLocale
-        QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
-
-        logo_img_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "Novelda_logo_hvit_150dpi.png"
-        self.logo_img = QImage(str(logo_img_fp))
-
-    def init_window(self):
-        if self.app is None:
-            self.app = QApplication([])
-        if self.mwin is not None:
+    def draw(self, inx: int, ts: int):
+        frame: RadarDirectBeamData = self.frames[inx]
+        if self.range_vec is None:
+            self._init_axes(frame)
+        if self.shown is frame and not self._dirty:
             return
-        
-        self.app.setStyle('Fusion')
-        pal = QPalette()
-        base_bg = QColor("#3A3E44")   # window/background
-        alt_bg  = QColor("#2A2D30")   # alternate
-        text_fg = QColor('#E6E6E6')   # text/fg
+        self._dirty = False
+        self.shown = frame
+        data = frame.power_beam_data
 
-        pal.setColor(QPalette.Window, base_bg)
-        pal.setColor(QPalette.Base, base_bg)
-        pal.setColor(QPalette.AlternateBase, alt_bg)
-        pal.setColor(QPalette.Button, base_bg)
-        pal.setColor(QPalette.ToolTipBase, base_bg)
+        # below the threshold the fan has the lowest color
+        if self.apply_threshold and self.threshold is not None:
+            if self._masked is None or self._masked.shape != data.shape:
+                self._masked = np.empty_like(data)
+            np.copyto(self._masked, data)
+            self._masked[data < self.threshold[:data.shape[1]]] = BELOW_THRESHOLD_DB
+            self.fan_tile.set_data(self._masked)
+        else:
+            self.fan_tile.set_data(data)
 
-        pal.setColor(QPalette.WindowText, text_fg)
-        pal.setColor(QPalette.Text, text_fg)
-        pal.setColor(QPalette.ButtonText, text_fg)
-        pal.setColor(QPalette.ToolTipText, text_fg)
+        for k, ai in enumerate(self.angle_slices):
+            self.range_plot.set_data(("angle", ai), self.range_vec[:data.shape[1]], data[ai])
+        if self.angles.size > 1:
+            for k, ri in enumerate(self.range_slices):
+                self.angle_plot.set_data(("range", ri), self.angles, data[:, ri])
+        self.range_plot.refresh_readout()
+        self.angle_plot.refresh_readout()
 
-        pal.setColor(QPalette.Disabled, QPalette.WindowText, QColor('#8C8C8C'))
-        pal.setColor(QPalette.Disabled, QPalette.Text,       QColor('#8C8C8C'))
-        pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor('#8C8C8C'))
-        pal.setColor(QPalette.Disabled, QPalette.Base,       QColor('#2E3238'))
-        pal.setColor(QPalette.Disabled, QPalette.Button,     QColor('#2E3238'))
+    def _update_slice_series(self):
+        """Lines and fan markers of the chosen beams and ranges, in the colors of their chips."""
+        for plot, prefix, wanted in ((self.range_plot, "angle", self.angle_slices),
+                                     (self.angle_plot, "range", self.range_slices)):
+            for key in [k for k in plot.order if isinstance(k, tuple) and k[0] == prefix]:
+                plot.remove_series(key)
+            for k, inx in enumerate(wanted):
+                name = f"Beam {self.angles[inx]:g}°" if prefix == "angle" else f"Range {self.range_vec[inx]:.2f} m"
+                plot.add_series((prefix, inx), name, th.SERIES[k % len(th.SERIES)], width=2)
+        self.fan_tile.set_markers([(self.angles[i], th.SERIES[k % len(th.SERIES)]) for k, i in enumerate(self.angle_slices)],
+                                  [(self.range_vec[i], th.SERIES[k % len(th.SERIES)]) for k, i in enumerate(self.range_slices)]
+                                  if self.angles.size > 1 else [])
+        self.redraw()
 
-        self.app.setPalette(pal)
+    # --------------------------------------------------------------- settings
 
-        self.mwin = PlotMainWin(self.exit)
+    def _fan_clicked(self, rng: float, angle: float):
+        ai = self.angle_chips.nearest_index(angle)
+        ri = self.range_chips.nearest_index(rng)
+        if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            self.angle_chips.set_indices(self.angle_slices + [ai], emit=False)
+            self.range_chips.set_indices(self.range_slices + [ri], emit=False)
+        else:
+            self.angle_chips.set_indices([ai], emit=False)
+            self.range_chips.set_indices([ri], emit=False)
+        self.angle_slices = list(self.angle_chips.indices)
+        self.range_slices = list(self.range_chips.indices)
+        self._update_slice_series()
 
-        self.setupUi(self.mwin)
-        self.mwin.setWindowTitle("RadarDirect Beamforming")
+    def _angle_slices_changed(self, indices: list[int]):
+        self.angle_slices = indices
+        self._update_slice_series()
 
-        self.mwin.setFocusPolicy(QtCore.Qt.ClickFocus)
-        self.centralwidget.setFocusPolicy(QtCore.Qt.ClickFocus)
+    def _range_slices_changed(self, indices: list[int]):
+        self.range_slices = indices
+        self._update_slice_series()
 
-        self.hotkeyLabel.setText(("Space: play/pause"
-                                   "\nLeft/Right Arrow: change current plot"
-                                   "\nClick on plot: place plot marker"
-                                   "\nR: reset limits"
-                                   "\nA/D: move plot marker")
-                                    )
+    def _fan_mode_changed(self, mode: str):
+        self.fan_mode = mode
+        self.set_pref("fan_mode", mode)
+        if self.range_vec is not None:
+            self.fan_tile.set_mode(mode)
 
-        self.logoLabel.setPixmap(pg.QtGui.QPixmap.fromImage(self.logo_img).scaledToWidth(100, QtCore.Qt.SmoothTransformation))
+    def _beams_changed(self, on: bool):
+        self.show_beams = on
+        self.set_pref("beams", on)
+        if self.range_vec is not None:
+            self.fan_tile.show_beams(on)
 
-        self.resetLimitsBtn.released.connect(self.reset_limits)
+    def _flip_changed(self, on: bool):
+        self.flipped = on
+        self.set_pref("flipped", on)
+        if self.range_vec is not None:
+            self.fan_tile.set_flipped(on)
 
-        self.currFrameLEdit.returnPressed.connect(self.frame_edited)
+    def _power_changed(self, lo: float, hi: float):
+        self.range_plot.set_y_range(lo, hi)
+        self.angle_plot.set_y_range(lo, hi)
 
-        self.choose_plots_dialog = None
+    def _threshold_switch(self, on: bool):
+        self.apply_threshold = on
+        self.set_pref("threshold_on_fan", on)
+        self.redraw()
 
-        screen_size = self.app.primaryScreen().size()
-        best_ar = 16/10
-        self.mwin.resize(int(screen_size.height()*best_ar), int(screen_size.height()*0.9))
-        self.mwin.move(0, 0)
-        self.mwin.show()
+    # -------------------------------------------------------------- threshold
 
-        self.centralwidget.setFocus()
+    def _set_threshold_rows(self, ranges, values):
+        self.thr_table.blockSignals(True)
+        self.thr_table.setRowCount(0)
+        for r, v in zip(ranges, values):
+            row = self.thr_table.rowCount()
+            self.thr_table.insertRow(row)
+            self.thr_table.setItem(row, 0, QTableWidgetItem(f"{float(r):g}"))
+            self.thr_table.setItem(row, 1, QTableWidgetItem(f"{float(v):g}"))
+        self.thr_table.blockSignals(False)
 
-        if self._key_filter is None:
-            self._key_filter = KeyPressFilter(self.keyPressEvent)
-            self.app.installEventFilter(self._key_filter)
-        
-        self.beam_plotter = XYBeamPlotWidget(
-            color_min=-60.0,
-            color_max=20.0
-        )
-
-        self.range_baseband_plot = XY2DPlotWidget(
-            x_axis_name="Range",
-            y_axis_name="Power",
-            xaxis_unit="m",
-            y_axis_unit="dB",
-            plot_label="Range",
-            xrange=(-1, 10),
-            yrange=(-60, 40),
-            xmark_prefix="Rangebin ",
-            ymark_prefix=None,
-            plot_mark_prefix=None
-        )
-
-        self.range_baseband_plot.legend.anchor((1,1), (1,1), offset=(-5, 10))
-
-        self.angle_baseband_plot = XY2DPlotWidget(
-            x_axis_name="Angle",
-            y_axis_name="Power",
-            xaxis_unit="deg",
-            y_axis_unit="dB",
-            plot_label="Angle",
-            xrange=(-90, 90),
-            yrange=(-60, 40),
-            xmark_prefix="Angle ",
-            ymark_prefix=None,
-            plot_mark_prefix=None
-        )
-        self.angle_baseband_plot.legend.anchor((1,1), (1,1), offset=(-5, 10))
-
-        self.plotGridLayout.addWidget(self.beam_plotter, 0, 0, 1, 2)
-        self.plotGridLayout.addWidget(self.range_baseband_plot, 1, 0)
-        self.plotGridLayout.addWidget(self.angle_baseband_plot, 1, 1)
-        self.plotGridLayout.setRowStretch(0, 2)
-        self.plotGridLayout.setRowStretch(1, 1)
-
-        self.topDownCheckbox.setCheckState(QtCore.Qt.CheckState.Unchecked)
-        self.topDownCheckbox.stateChanged.connect(self.top_down_view_changed)
-
-        self.checkBoxPizzaOrInterp.stateChanged.connect(self.change_beam_plot_mode)
-
-        self.choose_plots_dialog = AddPlotDialog(self.mwin)
-        self.choose_plots_dialog.plotParamGroupBox.hide()
-
-        self.rangePickBtn.released.connect(
-            lambda: self.open_choose_plots_dialog(
-                dim_name="Range",
-                dim_unit="m",
-                dim_values=self.beam_plotter.range_vec,
-                selected_dim_indices=self._range_slices
-            )
-        )
-
-        self.anglePickBtn.released.connect(
-            lambda: self.open_choose_plots_dialog(
-                dim_name="Angle",
-                dim_unit="deg",
-                dim_values=self._az_beam_angles,
-                selected_dim_indices=self._angle_slices
-            )
-        )
-
-        self.threshPickBtn.released.connect(self.open_threshold_picker_dialog)
-
-        self._plot_line_colors = [
-            "#1C94E4",
-            "#69D17A",
-            "#CC713C",
-            "#E7FC8A",
-            "#1E9C92",
-            "#EE64A9",
-        ]
-
-        self._thresh_picker_dialog = PickThreshDialog(self.mwin)
-
-    def open_threshold_picker_dialog(self):
-        self._thresh_picker_dialog.fill_thresh_ranges_values(
-            self.threshold_ranges,
-            self.threshold_values
-        )
-
-        if self._thresh_picker_dialog.exec() == QDialog.DialogCode.Accepted:
-            # parse values
-            ranges_text = self._thresh_picker_dialog.threshAtRangesLEdit.text()
-            values_text = self._thresh_picker_dialog.threshValuesLEdit.text()
-
+    def _threshold_points(self):
+        points = []
+        for row in range(self.thr_table.rowCount()):
             try:
-                ranges = np.array([float(s.strip()) for s in ranges_text.split(",")])
-                values = np.array([float(s.strip()) for s in values_text.split(",")])
+                points.append((float(self.thr_table.item(row, 0).text()), float(self.thr_table.item(row, 1).text())))
+            except (AttributeError, ValueError):
+                return None
+        return sorted(points)
 
-                if ranges.size != values.size or ranges.size < 1:
-                    return  # invalid input, maybe show message somehow?
-
-                self.threshold_ranges = ranges
-                self.threshold_values = values
-
-                # update plot
-                self.make_thresh_from_vecs(self.threshold_ranges, self.threshold_values)
-
-            except Exception as e:
-                pass  # invalid input, maybe show message somehow?
-    
-    def remove_non_picked_slices(self, selected_dim_indices, plotter: XY2DPlotWidget):
-        # if slices have changed, remove old ones
-        existing_keys = list(plotter.plot_data_items.keys())
-        for key in existing_keys:
-            if key not in selected_dim_indices and key != self._thresh_line_key:
-                plotter.clear_data(key)
-    
-    def open_choose_plots_dialog(self, dim_name, dim_unit, dim_values, selected_dim_indices):
-
-        self.choose_plots_dialog.initialize(dim_name, dim_unit, dim_values, selected_dim_indices, 0)
-
-        if self.choose_plots_dialog.exec() == QDialog.DialogCode.Accepted:
-            chosen_dim_indices = self.choose_plots_dialog.chosen_dim_indices
-            if selected_dim_indices is self._angle_slices:
-                self._angle_slices = chosen_dim_indices
-                self.remove_non_picked_slices(self._angle_slices, self.range_baseband_plot)
-                self.draw_angle_slices()
-            elif selected_dim_indices is self._range_slices:
-                self._range_slices = chosen_dim_indices
-                self.remove_non_picked_slices(self._range_slices, self.angle_baseband_plot)
-                self.draw_range_slices()
-    
-    def change_beam_plot_mode(self):
-        state = self.checkBoxPizzaOrInterp.checkState()
-        self.beam_plotter.plotting_mode = 1 if state == QtCore.Qt.CheckState.Checked else 0
-        if self.rd_plot_data is not None:
-            self.draw_data_frame(self.rd_plot_data)
-
-    def gen_angle_slice_list(self, angles: list[float]):
-        self._angle_slices.clear()
-        for angle in angles:
-            closest_inx = (np.abs(self._az_beam_angles - angle)).argmin()
-            self._angle_slices.append(closest_inx)
-        
-        self._angle_slices = np.unique(self._angle_slices).tolist()
-    
-    def gen_range_slice_list(self, ranges: list[float]):
-
-        self._range_slices.clear()
-        for rng in ranges:
-            closest_inx = (np.abs(self.beam_plotter.range_vec - rng)).argmin()
-            self._range_slices.append(closest_inx)
-        self._range_slices = np.unique(self._range_slices).tolist()
-    
-    def draw_angle_slices(self):
-        for inx in self._angle_slices:
-            self.range_baseband_plot.plot_or_update_data(
-                inx,
-                self.beam_plotter.range_vec,
-                self.rd_plot_data.power_beam_data[inx],
-                line_color=self._plot_line_colors[(len(self.range_baseband_plot.plot_data_items)-1)%len(self._plot_line_colors)],
-                legend_label=f"Angle Slice {self._az_beam_angles[inx]:.1f} deg"
-            )
-
-    def draw_range_slices(self):
-        if self.is_single_angle:
+    def _threshold_edited(self, _item=None):
+        if self.range_vec is None:
             return
-        for inx in self._range_slices:
-            self.angle_baseband_plot.plot_or_update_data(
-                inx,
-                self._az_beam_angles,
-                self.rd_plot_data.power_beam_data[:, inx],
-                line_color=self._plot_line_colors[(len(self.angle_baseband_plot.plot_data_items))%len(self._plot_line_colors)],
-                legend_label=f"Range Slice {self.beam_plotter.range_vec[inx]:.1f} m"
-            )
-
-    def range_edited(self, min_val, max_val):
-        self.range_baseband_plot.change_xlims(min_val, max_val)
-    
-    def power_edited(self, min_val, max_val):
-        self.range_baseband_plot.change_ylims(min_val, max_val)
-        if self.is_single_angle:
+        points = self._threshold_points()
+        if points is None:
+            self.win.toast.show_text("The threshold needs a number in every cell")
             return
-        self.angle_baseband_plot.change_ylims(min_val, max_val)
-    
-    def angle_edited(self, min_val, max_val):
-        if self.is_single_angle:
-            return
-        self.angle_baseband_plot.change_xlims(min_val, max_val)
-
-    def top_down_view_changed(self):
-        state = self.topDownCheckbox.checkState()
-        self.beam_plotter.set_topdown_view(state)
-
-    def frame_edited(self):
-        if not self.initialized:
-            return
-        
-        curr_frame = int(self.currFrameLEdit.text()) - 1
-        if 0 <= curr_frame < len(self.rd_plot_data_buffer):
-            self.paused = True
-            self.curr_data_frame_inx = curr_frame
-            self.draw_data_frame(self.rd_plot_data_buffer[self.curr_data_frame_inx])
+        if points:
+            ranges, values = zip(*points)
+            self.threshold = np.interp(self.range_vec, ranges, values).astype(np.float32)
+            self.range_plot.set_data(THRESHOLD_KEY, self.range_vec, self.threshold)
         else:
-            self.currFrameLEdit.setText(f"{int(self.curr_data_frame_inx + 1)}")
+            self.threshold = None
+            self.range_plot.set_data(THRESHOLD_KEY, [], [])
+        self.redraw()
 
-    def set_label_time(self):
-        if self.first_timestamp is None or not self.initialized:
+    def _add_threshold_row(self):
+        points = self._threshold_points() or []
+        r = (points[-1][0] + 1.0) if points else 1.0
+        v = points[-1][1] if points else 0.0
+        self._set_threshold_rows([p[0] for p in points] + [r], [p[1] for p in points] + [v])
+        self._threshold_edited()
+
+    def _remove_threshold_row(self):
+        row = self.thr_table.currentRow()
+        if row < 0:
+            row = self.thr_table.rowCount() - 1
+        if row >= 0:
+            self.thr_table.removeRow(row)
+            self._threshold_edited()
+
+    # -------------------------------------------------------------------- view
+
+    def reset_view(self):
+        if self.range_vec is None:
             return
-
-        curr_frame_ts = self.rd_plot_data_buffer[self.curr_data_frame_inx].timestamp
-        curr_frame_seq = self.rd_plot_data_buffer[self.curr_data_frame_inx].seq_num
-        timetxt = time.strftime('%Y.%m.%d %H:%M:%S', time.localtime(curr_frame_ts/1000))
-        rel_time_txt = (curr_frame_ts - self.first_timestamp)/1000
-        self.seqNumTimeLabel.setText(
-            f"{timetxt}\nSince Start: {rel_time_txt:.1f}s\nSequence number: {curr_frame_seq}"
-            f"\nNum frames received: {self.frame_received_counter}"
-            f"\nNum frames dropped: {self.frame_dropped_counter}"
-            )
-
-    def reset_limits(self):
-        if not self.initialized:
-            return
-        
-        self._range_lim_ledit_helper.reset()
-        self._power_lim_ledit_helper.reset()
-        self._angle_lim_ledit_helper.reset()
-
-        self.beam_plotter.plot_item.autoRange()
-
-
-    def set_label_info(self):
-        fps = self.first_setup_dict["fps"]
-        is_live = self.first_setup_dict.get("is_live", True)
-        self.infoParamLabel.setText(
-            (f"FPS: {fps}"
-            f"\nDC Removal Smooth Coeff: {self.dc_smooth_coeff:.2f}")
-        )
-
-        liveplay_color = "#82f17e" if is_live else "#369ee4"
-        liveplay_text = "Live" if is_live else "Playback"
-
-        self.liveOrPlaybackLabel.setStyleSheet(f"""
-        QLabel {{
-            color: {liveplay_color};
-            font-size: 14pt;
-        }}
-        """)
-        self.liveOrPlaybackLabel.setText(liveplay_text)
-            
-    def set_label_curr_frame(self):
-        self.currFrameLEdit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-        self.totalNumFramesBuffLabel.setText(f"/ {self.curr_label_frame_max}")
-
-    def keyPressEvent(self, event: pg.QtGui.QKeyEvent):
-        # if dialogs are in focus, do not handle
-        if self.choose_plots_dialog.isVisible():
-            return False
-        
-        if self._thresh_picker_dialog.isVisible():
-            return False
-        
-        if event.key() == QtCore.Qt.Key_Space:
-            self.toggle_pause()
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Left:
-            self.move_frame(-1)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Right:
-            self.move_frame(1)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_R:
-            self.reset_limits()
-            return True
-
-        return False
-
-    def move_frame(self, direction: int):
-        if not self.initialized or len(self.rd_plot_data_buffer) <= 1:
-            return
-        self.paused = True
-        self.curr_data_frame_inx += direction
-        if self.curr_data_frame_inx < 0:
-            self.curr_data_frame_inx = 0
-        elif self.curr_data_frame_inx >= len(self.rd_plot_data_buffer):
-            self.curr_data_frame_inx = len(self.rd_plot_data_buffer) - 1
-
-        self.draw_data_frame(self.rd_plot_data_buffer[self.curr_data_frame_inx])
-        self.currFrameLEdit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-
-    def toggle_pause(self):
-        if not self.initialized:
-            return
-        self.paused = not self.paused
-
-        if not self.paused:
-            self.update()
-
-    def start_event_loop(self):
-        self.app.exec_()
-
-    def exit(self):
-        if self.shm_on_exit is not None:
-            self.shm_on_exit()
-        pg.exit()
-    
-    def handle_first_setup(self, setup_dict: dict):
-        self.first_setup_dict = setup_dict
-        if "num_saved_frames" in setup_dict:
-            self.num_saved_frames = setup_dict["num_saved_frames"]
-            if self.num_saved_frames < 0:
-                self.num_saved_frames = 100_000
-            else:
-                self.num_saved_frames = int(self.num_saved_frames)
-
-        self._drop_frames_threshold = self.num_saved_frames + self.first_setup_dict["fps"]*5
-
-        self.dc_smooth_coeff = self.first_setup_dict.get("dc_smooth_coeff", None)
-
-        self.color_map_range = setup_dict.get("color_map_range", np.array([-60.0, 20.0]))
-        self.beam_sector_width_deg = setup_dict.get("beam_sector_width_deg", 20.0)
-
-        self.set_label_info()
-
-        self.beam_plotter.initialize_plot(
-            self.first_setup_dict["az_beam_angles"],
-            self.first_setup_dict["num_rangebins"],
-            range_offset=self.first_setup_dict["range_offset"],
-            bin_length=self.first_setup_dict["bin_length"],
-            beam_sector_width_deg=self.beam_sector_width_deg
-            )
-        
-        self.beam_plotter.set_colormap_range(self.color_map_range[0], self.color_map_range[1])
-
-        self._az_beam_angles = self.first_setup_dict["az_beam_angles"]
-        self.is_single_angle = len(self._az_beam_angles) == 1
-        self._az_beam_angles_rad = np.deg2rad(self._az_beam_angles)
-        
-        self._range_lim_vec = self.first_setup_dict.get("range_lim_vec", [0.0, self.beam_plotter.range_vec[-1]])
-        self._angle_lim_vec = self.first_setup_dict.get("angle_lim_vec", [self._az_beam_angles[0], self._az_beam_angles[-1]+40.0])
-        self._power_lim_vec = self.first_setup_dict.get("power_lim_vec", [-80.0, 30.0])
-
-        rangediff = self._range_lim_vec[1] - self._range_lim_vec[0]
-        self._range_lim_vec[1] += rangediff/5
-
-        self._range_lim_ledit_helper = LimitEditLineHelper(
-            self.rangeMinLEdit,
-            self.rangeMaxLEdit,
-            self._range_lim_vec[0],
-            self._range_lim_vec[-1],
-            QDoubleValidator(),
-            self.range_edited
-        )
-
-        self._power_lim_ledit_helper = LimitEditLineHelper(
-            self.powerMinLEdit,
-            self.powerMaxLEdit,
-            self._power_lim_vec[0],
-            self._power_lim_vec[-1],
-            QDoubleValidator(),
-            self.power_edited
-        )
-
-
-        self._angle_lim_ledit_helper = LimitEditLineHelper(
-            self.angleMinLEdit,
-            self.angleMaxLEdit,
-            self._angle_lim_vec[0],
-            self._angle_lim_vec[-1],
-            QDoubleValidator(),
-            self.angle_edited
-        )
-
-        self.initialized = True
-
-        self.threshold_ranges = setup_dict.get("threshold_ranges", [])
-        self.threshold_values = setup_dict.get("threshold_values", [])
-
-        range_slices_to_plot = setup_dict.get("range_slices_to_plot", [1.0])
-        angle_slices_to_plot = setup_dict.get("angle_slices_to_plot", [0.0])
-
-        self.make_thresh_from_vecs(self.threshold_ranges, self.threshold_values)
-
-        self.reset_limits()
-
-        self.gen_angle_slice_list(angle_slices_to_plot)
-        self.gen_range_slice_list(range_slices_to_plot)
-
-        if self.is_single_angle:
-
-            for thing in (self.rangePickBtn, self.anglePickBtn,
-                        self.angleMinLEdit, self.angleMaxLEdit):
-                thing.setDisabled(True)
-                thing.setToolTip("Disabled for single angle beamforming")
-    
-    def make_thresh_from_vecs(self, range_vec: np.ndarray, value_vec: np.ndarray) -> np.ndarray:
-        thresh_color = (255, 0, 0)
-        if not len(range_vec) or not len(value_vec) or len(range_vec) != len(value_vec):
-            self.linear_thresh_vec = None
-            self.range_baseband_plot.plot_or_update_data(self._thresh_line_key, np.array([]), np.array([]),
-                                                         line_color=thresh_color, legend_label="Threshold")
-            return None
-        self.linear_thresh_vec = np.interp(
-            self.beam_plotter.range_vec,
-            range_vec,
-            value_vec,
-            left=value_vec[0],
-            right=value_vec[-1]
-        )
-
-        self.range_baseband_plot.plot_or_update_data(self._thresh_line_key, self.beam_plotter.range_vec, self.linear_thresh_vec,
-                                               line_color=thresh_color, legend_label="Threshold")
-    
-        return self.linear_thresh_vec
-        
-    def receive_data(self, data: RadarDirectBeamData | dict):
-
-        # setup
-        if self.first_setup_dict is None:
-            if isinstance(data, dict):
-                self.handle_first_setup(data)
-                return
-        
-        if self.first_timestamp is None:
-            self.first_timestamp = data.timestamp
-
-        self.rd_plot_data_buffer.append(data)
-        self.frame_received_counter += 1
-
-    def update(self):
-        if not len(self.rd_plot_data_buffer):
-            return
-
-        if not self.paused:
-            self.curr_data_frame_inx = len(self.rd_plot_data_buffer) - 1
-            if self.rd_plot_data is not self.rd_plot_data_buffer[self.curr_data_frame_inx]:
-                self.draw_data_frame(self.rd_plot_data_buffer[self.curr_data_frame_inx])
-
-        # Limit the buffer size to avoid memory issues
-        if len(self.rd_plot_data_buffer) > self._drop_frames_threshold:
-            oldlen = len(self.rd_plot_data_buffer)
-            self.rd_plot_data_buffer = self.rd_plot_data_buffer[-self.num_saved_frames:]
-            num_removed = oldlen - len(self.rd_plot_data_buffer)
-            self.frame_dropped_counter += num_removed
-            self.curr_data_frame_inx = np.clip(self.curr_data_frame_inx - num_removed, 0, len(self.rd_plot_data_buffer)-1)
-            self.set_label_curr_frame()
-
-        if self.curr_label_frame_max != len(self.rd_plot_data_buffer):
-            self.curr_label_frame_max = len(self.rd_plot_data_buffer)
-            self.set_label_curr_frame()
-        
-        self.set_label_time()
-
-    def draw_data_frame(self, frame: RadarDirectBeamData):
-        
-        self.rd_plot_data = frame
-
-        # generate power and phase beam data if there arent any
-
-        if self.linear_thresh_vec is not None:
-            if self._buff_for_beam_thresh is None:
-                self._buff_for_beam_thresh = np.empty_like(frame.power_beam_data)
-
-            self._buff_for_beam_thresh[:] = frame.power_beam_data
-
-            self._buff_for_beam_thresh[self._buff_for_beam_thresh < self.linear_thresh_vec] = -200.0
-            
-            self.beam_plotter.update_data(self._buff_for_beam_thresh)
-        else:
-            self.beam_plotter.update_data(frame.power_beam_data)
-        
-        self.draw_angle_slices()
-        self.draw_range_slices()
-        
-        self.set_label_curr_frame()
-        self.set_label_time()
-
-    def get_title_string(self):
-        return f"PlotName"
-
+        for edit in (self.levels_edit, self.range_edit, self.angle_edit, self.power_edit):
+            edit.reset()
+        self.fan_tile.reset_view()

@@ -1,637 +1,333 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
-import time
 import numpy as np
-from dataclasses import dataclass
-from pathlib import Path
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QLabel
 
-import pyqtgraph as pg
+from NoveldaUtils.plotui import theme as th
+from NoveldaUtils.plotui.base import (ALL_TX_OFF, PlotterBase, lim_vec, pulse_doppler_rows, radar_source_rows, range_bins,
+                               range_lims)
+from NoveldaUtils.plotui.maps import HEATMAP, SURFACE, Axis, MapGrid
+from NoveldaUtils.plotui.plots import LinePlot, TileGrid
+from NoveldaUtils.plotui.widgets import Card, InfoTable, RangeEdit, Segmented, switch_row
 
-from pyqtgraph.Qt.QtWidgets import (
-    QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QLineEdit,
-    QPushButton, QApplication, QCheckBox
-    )
-from pyqtgraph.Qt.QtGui import QDoubleValidator, QIcon, QImage, QPalette, QColor
-import pyqtgraph.Qt.QtCore as QtCore
+from RangeDopplerPlotter.rangedoppler_data import RDRawPlotData, RDRawSetup, RangeDopplerParams
 
-from RangeDopplerPlotter.surface_plot_widget import Matrix3DPlot, AxisConfig, CameraState
 
-ALL_TX_OFF = 2**16-1
+class RangeDopplerPlotter(PlotterBase):
+    """Range-Doppler maps of the raw channels, one per (TX, RX), as heatmaps or 3D surfaces.
+    Below them a range cut and a Doppler cut through one cell of all maps: the strongest
+    moving target, or a cell picked with a click."""
 
-@dataclass
-class RDRawSetup:
-    num_tx_channels : int
-    num_rx_channels : int
-    num_bins_range  : int
-    num_bins_doppler: int
-    fps             : int
-    fft_size        : int
-    range_offset    : float
-    bin_length      : float
-    zlim_vec        : np.ndarray[float, 2]
-    convert2pwr     : bool
+    title = "Range-Doppler Raw"
+    settings_name = "RangeDopplerRaw"
+    params_class = RangeDopplerParams
+    uses_opengl = True
 
-@dataclass
-class RDRawPlotData:
-    RDRawSetup: RDRawSetup
-    rd_dict_data   : dict[tuple[int, int], np.ndarray] # for tx0rx0, (0,0) : dataArray
-    trx_mask  : np.ndarray
-    timestamp : float
-    seq_num   : int
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.setup: RDRawSetup = None
+        self.range_axis: Axis = None
+        self.doppler_axis: Axis = None
+        self.keys: list[tuple[int, int]] = []
+        self.shown: RDRawPlotData = None
+        # (range m, Doppler Hz) of the cuts
+        self.cut: tuple[float, float] = None
 
-class KeyPressFilter(QtCore.QObject):
-    def __init__(self, callback):
-        super().__init__()
-        self._callback = callback
+    # ---------------------------------------------------------------------- ui
 
-    def eventFilter(self, obj, event: pg.QtGui.QKeyEvent):
-        if event.type() == QtCore.QEvent.KeyPress:
-            return self._callback(event)
+    def build_ui(self):
+        self.mode = self.pref("view", SURFACE)
+        self.show_cuts = self.pref("cuts", True)
+        self.follow = self.pref("follow", True)
+        self.wireframe = self.pref("wireframe", False)
 
-        return False
+        self.maps = MapGrid(self.cmap, (-70.0, 10.0))
+        self.maps.cell_clicked.connect(self._cell_clicked)
+        self.maps.view_changed.connect(self._maps_zoomed)
+        self.cut_grid = TileGrid()
+        self.range_cut = LinePlot("Range cut", "Range", "m", "Power", "dB", x_fmt="{:.3f}", index_name="bin")
+        self.doppler_cut = LinePlot("Doppler cut", "Doppler", "Hz", "Power", "dB", x_fmt="{:.2f}")
+        self.cut_grid.set_tiles([self.range_cut, self.doppler_cut], 2)
+        self.cut_grid.setVisible(self.show_cuts)
+        self.win.plot_lay.addWidget(self.maps, 3)
+        self.win.plot_lay.addWidget(self.cut_grid, 1)
 
-class PlotMainWin(QMainWindow):
+        card = self.win.add_card(Card("Display"))
+        self.view_seg = Segmented([(HEATMAP, "Heatmap"), (SURFACE, "3D surface")], self.mode)
+        self.view_seg.changed.connect(self._view_changed)
+        card.add_row("View", self.view_seg)
+        self.range_edit = RangeEdit("m", 2, 0.1)
+        self.range_edit.changed.connect(lambda lo, hi: self._limits_changed())
+        card.add_row("Range", self.range_edit)
+        self.doppler_edit = RangeEdit("Hz", 1, 1.0)
+        self.doppler_edit.changed.connect(lambda lo, hi: self._limits_changed())
+        card.add_row("Doppler", self.doppler_edit)
+        self.power_edit = RangeEdit("dB", 1, 5.0)
+        self.power_edit.changed.connect(self._power_changed)
+        card.add_row("Power", self.power_edit)
+        self.maps.colorbar.levels_changed.connect(self._colorbar_dragged)
+        card.add_row("Colors", self.colormap_box(self.maps.set_colormap), "The colors of the heatmaps and the 3D surfaces")
+        row, self.wire_sw = switch_row("Wireframe", self.wireframe, "A grid on the 3D surfaces")
+        self.wire_sw.toggled.connect(self._wire_changed)
+        self.wire_row = card.add_widget(row)
+        card.add_buttons(("Reset view", self.reset_view))
 
-    def __init__(self, on_close_func):
-        self.on_close_func = on_close_func
-        super().__init__()
+        cuts = self.win.add_card(Card("Cuts"))
+        row, self.cuts_sw = switch_row("Show range and Doppler cuts", self.show_cuts)
+        self.cuts_sw.toggled.connect(self._cuts_changed)
+        cuts.add_widget(row)
+        row, self.follow_sw = switch_row("Follow the strongest target", self.follow,
+                                         "The cuts go through the strongest cell that is not at 0 Hz, "
+                                         "in the shown range and Doppler limits")
+        self.follow_sw.toggled.connect(self._follow_changed)
+        cuts.add_widget(row)
+        self.cut_label = QLabel("-")
+        cuts.add_row("Cut at", self.cut_label)
+        hint = QLabel("Click a heatmap cell to pin the cuts there, W A S D move them")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        cuts.add_widget(hint)
 
-        icon_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "cropped-NOVELDA-icon-192x192.png"
+        rd = self.win.add_card(Card("Range-Doppler"))
+        self.rd_table = InfoTable()
+        rd.add_widget(self.rd_table)
+        radar = self.win.add_card(Card("Radar"))
+        self.radar_table = InfoTable()
+        radar.add_widget(self.radar_table)
+        self._mode_widgets()
 
-        icon = QIcon(str(icon_fp))
-        self.setWindowIcon(icon)
-        
+    def help_plot_section(self):
+        return [("Wheel", "Zoom, all heatmaps together"), ("Drag", "Move the heatmaps"),
+                ("Click", "Pin the cuts on a cell"), ("W A S D", "Move the pinned cuts"),
+                ("X  Y  Z", "3D: look along an axis"), ("Right click", "3D: mark a point")]
 
-    def closeEvent(self, event):
-        self.on_close_func()
-        event.accept()
+    # ------------------------------------------------------------------ params
 
-class RangeDopplerPlotter:
+    def on_params(self, params: RangeDopplerParams):
+        self.win.setWindowTitle(f"{params.ModuleType} Range-Doppler Raw")
+        self.set_subtitle(params.ModuleType)
+        self.power_edit.set_defaults(*lim_vec(params.ZLimVec, (-70.0, 10.0)))
+        self.maps.set_levels(*self.power_edit.values())
+        self.radar_table.set_rows(radar_source_rows(params, with_tx_sequence=False))
+        fps = params.FPS
+        rows = pulse_doppler_rows(params)
+        if params.FFTSize:
+            rows.append(("Doppler span", f"±{fps / 2:g} Hz"))
+        if params.FramesBetweenPD > 0 and fps > 0:
+            rows.append(("Map rate", f"{fps / params.FramesBetweenPD:.3g} per s"))
+        self.rd_table.set_rows(rows)
 
-    def __init__(self, shm_on_exit=None):
-        self.plot = None
-        self.plot_linear_scale: bool       = False
-        self.shm_on_exit = shm_on_exit
+    def waiting_hint(self) -> str:
+        p = self.params
+        if p.FPS > 0 and p.NumFramesInPD > 0:
+            return f"The first map comes about {p.NumFramesInPD / p.FPS:.1f} s after the radar starts"
+        return ""
 
-        self.x_lim_vec: np.ndarray = None
-        self.y_lim_vec: np.ndarray = None
-        self.z_lim_vec: np.ndarray = None
-        
-        self.rd_setup: RDRawSetup = None
-        self.rd_plot_data: RDRawPlotData = None
+    def frame_bytes(self, frame: RDRawPlotData) -> int:
+        return sum(arr.nbytes for arr in frame.rd_dict_data.values() if arr is not None)
 
-        self.app = None
-        self.initialized = False
+    def frames_per_second(self) -> float:
+        return self.params.FPS / max(self.params.FramesBetweenPD, 1)
 
-        self._key_filter = None
-        self.mainwin = None
+    def max_buffered_frames(self) -> int:
+        value = int(self.params.MaxBufferedFrames)
+        return 1_000_000 if value < 0 else max(value, 1000)
 
-        self.num_saved_frames = 100
+    # ----------------------------------------------------------------- drawing
 
-        self.paused = False
-        self.curr_data_frame_inx = 0
-        self.curr_label_frame_max = 0
+    def _init_axes(self, frame: RDRawPlotData):
+        s = self.setup = frame.RDRawSetup
+        p = self.params
+        self.range_axis = Axis("Range", "m", range_bins(s.num_bins_range, s.range_offset, s.bin_length), "{:.3f}")
+        # Doppler bin j is (j - n/2) * fps / fft_size
+        res = s.fps / s.fft_size if s.fft_size else 1.0
+        self.doppler_axis = Axis("Doppler", "Hz", (np.arange(s.num_bins_doppler) - s.num_bins_doppler / 2) * res)
+        self.range_edit.set_defaults(*range_lims(p.XLimVec, self.range_axis.values, p.default_start_range))
+        self.doppler_edit.set_defaults(*lim_vec(p.YLimVec, self.doppler_axis.lims()))
+        self._limits_changed()
 
-        self.first_setup_dict = None
-        self.first_timestamp = None
-        self.is_live = True
+    def _channel_title(self, key) -> str:
+        tx, rx = key
+        return f"{'TX off' if tx == ALL_TX_OFF else f'TX {tx}'} · RX {rx}"
 
-        self.did_first_lims_change = False
+    def _layout(self):
+        txs = sorted({k[0] for k in self.keys})
+        rxs = sorted({k[1] for k in self.keys})
+        # a row per TX and a column per RX, a channel that is missing leaves no gap
+        items = [((tx, rx), self._channel_title((tx, rx))) for tx in txs for rx in rxs if (tx, rx) in self.keys]
+        self.maps.configure(items, self.doppler_axis, self.range_axis, max(1, len(rxs)), self.mode)
+        self.maps.set_wireframe(self.wireframe)
+        self.maps.set_levels(*self.power_edit.values())
+        self.maps.set_colormap(self.cmap)
+        # a line per channel in the cuts, made again so lines of channels that are gone go too
+        for cut in (self.range_cut, self.doppler_cut):
+            for key in list(cut.order):
+                cut.remove_series(key)
+            for k, key in enumerate(self.keys):
+                cut.add_series(key, self._channel_title(key), th.SERIES[k % len(th.SERIES)], width=1.6)
 
-        self.frame_received_counter = 0
-        self.frame_dropped_counter = 0
-
-        # timestamp received : RDRawPlotData
-        self.rd_plot_data_buffer: list[RDRawPlotData] = []
-        self.plot_dict: dict[tuple[int, int], Matrix3DPlot] = {}
-
-        self.range_axis = AxisConfig("Range", "m", 0, 100, 100)
-        self.doppler_axis = AxisConfig("Doppler", "Hz", -50, 50, 100)
-        self.power_axis = AxisConfig("Power", "dB", -100, 0, 100)
-        from PySide6.QtCore import QLocale
-        QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
-
-        logo_img_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "Novelda_logo_hvit_150dpi.png"
-        self.logo_img = QImage(str(logo_img_fp))
-
-    def make_double_lineedit(self, in_box, first_label, second_label, width=100):
-        line_edit_w = QWidget(self.mainwidget)
-        line_edit_lay = QHBoxLayout(line_edit_w)
-        line_edit_lay.setContentsMargins(0, 0, 0, 0)
-        in_box.addWidget(line_edit_w)
-
-        first_label_widget = QLabel(first_label, line_edit_w)
-        line_edit_lay.addWidget(first_label_widget, 1)
-
-        second_lineedit = QLineEdit(line_edit_w)
-        second_lineedit.setValidator(QDoubleValidator())
-        second_lineedit.setFixedWidth(width)
-        line_edit_lay.addWidget(second_lineedit, 1, alignment=QtCore.Qt.AlignLeft)
-
-        second_label_widget = QLabel(second_label, line_edit_w)
-        line_edit_lay.addWidget(second_label_widget, 1)
-
-        return first_label_widget, second_lineedit, second_label_widget
-
-    def init_window(self):
-        if self.app is None:
-            self.app = QApplication([])
-        if self.mainwin is not None:
+    def draw(self, inx: int, ts: int):
+        frame: RDRawPlotData = self.frames[inx]
+        if self.setup is None:
+            self.keys = sorted(frame.rd_dict_data)
+            self._init_axes(frame)
+            self._layout()
+        elif sorted(frame.rd_dict_data) != self.keys:
+            self.keys = sorted(frame.rd_dict_data)
+            self._layout()
+        if self.shown is frame and not self._dirty:
             return
-        
-        self.app.setStyle('Fusion')
-        pal = QPalette()
-        base_bg = QColor("#3A3E44")   # window/background
-        alt_bg  = QColor("#2A2D30")   # alternate
-        text_fg = QColor('#E6E6E6')   # text/fg
+        self._dirty = False
+        self.shown = frame
+        for key, data in frame.rd_dict_data.items():
+            if data is not None:
+                self.maps.set_data(key, data)
+        self._draw_cuts(frame)
 
-        pal.setColor(QPalette.Window, base_bg)
-        pal.setColor(QPalette.Base, base_bg)
-        pal.setColor(QPalette.AlternateBase, alt_bg)
-        pal.setColor(QPalette.Button, base_bg)
-        pal.setColor(QPalette.ToolTipBase, base_bg)
+    def _strongest_cell(self, frame: RDRawPlotData) -> tuple[float, float] | None:
+        maps = [d for d in frame.rd_dict_data.values() if d is not None]
+        if not maps:
+            return None
+        # the highest value of every cell over all maps, in a copy that the limits are written into
+        peak = np.array(maps[0], dtype=float)
+        for data in maps[1:]:
+            np.maximum(peak, data, out=peak)
+        r, d = self.range_axis.values, self.doppler_axis.values
+        rlo, rhi = self.range_edit.values()
+        dlo, dhi = self.doppler_edit.values()
+        res = abs(d[1] - d[0]) if d.size > 1 else 0.0
+        rmask = ((r >= rlo) & (r <= rhi))[:peak.shape[0]]
+        # 0 Hz is the static scene, the cell next to it too
+        dmask = ((d >= dlo) & (d <= dhi) & (np.abs(d) > res * 1.5))[:peak.shape[1]]
+        if not rmask.any() or not dmask.any():
+            return None
+        sub = peak[:rmask.size, :dmask.size]
+        sub[~rmask, :] = -np.inf
+        sub[:, ~dmask] = -np.inf
+        ri, di = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        return float(r[ri]), float(d[di])
 
-        pal.setColor(QPalette.WindowText, text_fg)
-        pal.setColor(QPalette.Text, text_fg)
-        pal.setColor(QPalette.ButtonText, text_fg)
-        pal.setColor(QPalette.ToolTipText, text_fg)
-
-        self.app.setPalette(pal)
-
-        self.mainwin = PlotMainWin(self.exit)
-        self.mainwin.setWindowTitle("Range Doppler Plotter")
-
-        self.mainwidget = QWidget(self.mainwin)
-        self.mainwin.setCentralWidget(self.mainwidget)
-        vbox_layout = QVBoxLayout(self.mainwidget)
-
-        # top 90%
-        grid_container = QWidget(self.mainwidget)
-        self.gridLayout = QGridLayout(grid_container)
-        self.gridLayout.setSpacing(2)
-        self.gridLayout.setContentsMargins(0, 0, 0, 0)
-        vbox_layout.addWidget(grid_container, 95)
-        vbox_layout.setContentsMargins(0, 0, 0, 0)
-
-        # bottom 10%
-        controls_first_w = QWidget(self.mainwidget)
-        vbox_layout.addWidget(controls_first_w, 5)
-        controls_first_hbox = QHBoxLayout(controls_first_w)
-        controls_first_hbox.setContentsMargins(0, 0, 0, 0)
-
-        # info label
-        self.infolabel = QLabel("", parent=self.mainwidget)
-        self.infolabel.setStyleSheet(f"""
-            QLabel {{
-                color: #b1b7c0;
-                font-size: 10pt;
-            }}
-        """)
-
-        self.live_or_playback_label = QLabel("", parent=self.mainwidget)
-        self.live_or_playback_label.setContentsMargins(1, 5, 1, 5)
-
-        self.time_label = QLabel("", parent=self.mainwidget)
-        self.time_label.setStyleSheet(self.infolabel.styleSheet())
-        self.time_label.setContentsMargins(1, 5, 1, 5)
-
-        self.hotkey_label = QLabel(text=("Space: play/pause"
-                                   "\nLeft/Right Arrow: change current RD plot"
-                                   "\nXYZ: orthographic projection on axes"
-                                   "\nR: reset camera to default"
-                                   "\nRight-Click: place plot marker"
-                                   "\nWASD: move plot marker"), 
-                                   parent=self.mainwidget
-                                    )
-        self.hotkey_label.setStyleSheet(self.infolabel.styleSheet())
-        self.hotkey_label.setContentsMargins(1, 10, 1, 5)
-
-        self.logo_label = QLabel()
-        self.logo_label.setPixmap(pg.QtGui.QPixmap.fromImage(self.logo_img).scaledToWidth(100, QtCore.Qt.SmoothTransformation))
-        img_ar = self.logo_img.width() / self.logo_img.height()
-        # self.logo_label.setMaximumWidth(100)
-        # self.logo_label.setMaximumHeight(int(100/img_ar))
-
-        controls_first_hbox.addStretch(2)
-        controls_first_hbox.addWidget(self.logo_label, 1, alignment=QtCore.Qt.AlignLeft | QtCore.Qt.AlignCenter)
-        controls_first_hbox.addStretch(20)
-        controls_first_hbox.addWidget(self.hotkey_label, 1, alignment=QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
-        controls_first_hbox.addStretch(2)
-
-        # vert box for live/playback label, and info label below
-
-        live_play_w = QWidget(self.mainwidget)
-        live_play_vbox = QVBoxLayout(live_play_w)
-        controls_first_hbox.addWidget(live_play_w, 1, alignment=QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
-
-        live_play_vbox.setContentsMargins(0, 0, 0, 0)
-        live_play_vbox.addWidget(self.live_or_playback_label, 1)
-        live_play_vbox.addWidget(self.infolabel, 1)
-        live_play_vbox.addStretch(5)
-
-        # -----------------
-
-        controls_first_hbox.addStretch(1)
-
-        # left controls, xy min max
-        controls_left_w = QWidget(self.mainwidget)
-        controls_left_vbox = QVBoxLayout(controls_left_w)
-        controls_first_hbox.addWidget(controls_left_w)
-
-        # right controls, z min max, frame
-        controls_right_w = QWidget(self.mainwidget)
-        controls_right_vbox = QVBoxLayout(controls_right_w)
-        controls_first_hbox.addWidget(controls_right_w)
-
-        self.rangemax_lineedit = self.make_double_lineedit(controls_left_vbox, "Range max:\t", "m")[1]
-        self.rangemin_lineedit = self.make_double_lineedit(controls_left_vbox, "Range min:\t", "m")[1]
-
-        self.dopplermax_lineedit = self.make_double_lineedit(controls_left_vbox, "Doppler max:\t", "Hz")[1]
-        self.dopplermin_lineedit = self.make_double_lineedit(controls_left_vbox, "Doppler min:\t", "Hz")[1]
-
-        self.zmax_lineedit = self.make_double_lineedit(controls_right_vbox, "Power max:", "dB")[1]
-        self.zmin_lineedit = self.make_double_lineedit(controls_right_vbox, "Power min:", "dB")[1]
-
-        _, self.frame_lineedit, self.frame_buffered_label = self.make_double_lineedit(
-            controls_right_vbox, "Current RD Plot / total buffered:", "/", width=80)
-
-        # reset limits button, grid label, grid checkbox
-        reset_wiref_check_w = QWidget(self.mainwidget)
-        reset_wiref_check_hbox = QHBoxLayout(reset_wiref_check_w)
-        controls_right_vbox.addWidget(reset_wiref_check_w)
-
-        reset_limits_btn = QPushButton("Reset Limits", self.mainwidget)
-        reset_limits_btn.setMaximumWidth(100)
-        reset_limits_btn.released.connect(self.reset_limits)
-
-        reset_wiref_check_hbox.addWidget(reset_limits_btn)
-
-        wireframe_checkbox = QCheckBox("Show wireframe", tristate=False)
-        wireframe_checkbox.setCheckState(QtCore.Qt.CheckState.Unchecked)
-        reset_wiref_check_hbox.addWidget(wireframe_checkbox)
-        wireframe_checkbox.stateChanged.connect(self.wireframe_check_changed)
-
-        reset_wiref_check_hbox.addStretch(20)
-
-        # connect line edits to limits_edited
-        self.rangemin_lineedit.returnPressed.connect(self.limits_edited)
-        self.rangemax_lineedit.returnPressed.connect(self.limits_edited)
-        self.dopplermin_lineedit.returnPressed.connect(self.limits_edited)
-        self.dopplermax_lineedit.returnPressed.connect(self.limits_edited)
-        self.zmin_lineedit.returnPressed.connect(self.limits_edited)
-        self.zmax_lineedit.returnPressed.connect(self.limits_edited)
-        self.frame_lineedit.returnPressed.connect(self.frame_edited) 
-
-        screen_size = self.app.primaryScreen().size()
-        best_ar = 16/10
-        self.mainwin.resize(int(screen_size.height()*best_ar), int(screen_size.height()*0.9))
-        self.mainwin.move(0, 0)
-        self.mainwin.show()
-
-        self.mainwidget.setFocus()
-
-        # add dummy plot to initialize opengl context
-        dummy_plot = Matrix3DPlot(self.range_axis, self.doppler_axis, self.power_axis)
-        self.gridLayout.addWidget(dummy_plot.local_view, 0, 0)
-        self.gridLayout.removeWidget(dummy_plot.local_view)
-        dummy_plot.local_view.deleteLater()
-
-        self.waiting_label = QLabel("Waiting for data...", self.mainwidget)
-        self.waiting_label.setStyleSheet(f"""
-            QLabel {{
-                color: white;
-                font-size: 20pt;
-                font-weight: bold;
-                background-color: rgba(0, 0, 0, 100);
-                padding: 5px;
-                border-radius: 3px;
-            }}
-        """)
-        self.gridLayout.addWidget(self.waiting_label, 0, 0)
-
-        controls_first_hbox.addWidget(self.time_label, 1, alignment=QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
-
-        controls_first_hbox.addStretch(20)
-        controls_left_vbox.addStretch(100)
-        controls_right_vbox.addStretch(100)
-
-        if self._key_filter is None:
-            self._key_filter = KeyPressFilter(self.keyPressEvent)
-            self.app.installEventFilter(self._key_filter)
-    
-    def wireframe_check_changed(self, newstate: QtCore.Qt.CheckState):
-        for plot in self.plot_dict.values():
-            plot.wireframe_change_state(newstate == QtCore.Qt.CheckState.Checked.value)
-    
-    def frame_edited(self):
-        if not self.initialized:
+    def _draw_cuts(self, frame: RDRawPlotData):
+        if self.follow or self.cut is None:
+            cell = self._strongest_cell(frame)
+            if cell is not None:
+                self.cut = cell
+        if self.cut is None:
             return
-        
-        curr_frame = int(self.frame_lineedit.text()) - 1
-        if 0 <= curr_frame < len(self.rd_plot_data_buffer):
-            self.paused = True
-            self.curr_data_frame_inx = curr_frame
-            self.draw_data_frame(self.rd_plot_data_buffer[self.curr_data_frame_inx])
-        else:
-            self.frame_lineedit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-
-    def set_label_time(self):
-        if self.first_timestamp is None or not self.initialized:
+        rng, dop = self.cut
+        ri = self.range_axis.index(rng)
+        di = self.doppler_axis.index(dop)
+        self.maps.set_pin(dop, rng)
+        self.cut_label.setText(f"{self.range_axis.values[ri]:.2f} m, {self.doppler_axis.values[di]:.2f} Hz"
+                               + ("  (strongest)" if self.follow else "  (pinned)"))
+        if not self.show_cuts:
             return
-
-        curr_frame_ts = self.rd_plot_data_buffer[self.curr_data_frame_inx].timestamp
-        curr_frame_seq = self.rd_plot_data_buffer[self.curr_data_frame_inx].seq_num
-        timetxt = time.strftime('%Y.%m.%d %H:%M:%S', time.localtime(curr_frame_ts/1000))
-        rel_time_txt = (curr_frame_ts - self.first_timestamp)/1000
-        self.time_label.setText(f"{timetxt}\nSince Start: {rel_time_txt:.1f}s\nSequence number: {curr_frame_seq}"
-            f"\nNum frames received: {self.frame_received_counter}"
-            f"\nNum frames dropped: {self.frame_dropped_counter}"
-            )
-
-    def reset_limits(self):
-        if not self.initialized:
-            return
-        
-        range_const_start = self.first_setup_dict.get("default_start_range", 0)
-
-        for plot in self.plot_dict.values():
-            if range_const_start > 0:
-                plot.change_xlims(range_const_start, self.range_axis.max_val)
-            else:
-                plot.change_xlims(self.range_axis.min_val, self.range_axis.max_val)
-
-            plot.change_ylims(self.doppler_axis.min_val, self.doppler_axis.max_val)
-            plot.change_zlims(self.rd_setup.zlim_vec[0], self.rd_setup.zlim_vec[1])
-
-        self.init_range_doppler_lineedit()
-    
-    def set_label_info(self):
-        frames_btw_pd = self.first_setup_dict["frames_between_pd"]
-        num_frames_in_pd = self.first_setup_dict["num_frames_in_pd"]
-        fps = self.first_setup_dict["fps"]
-        enable_dc_removal = self.first_setup_dict["enable_dc_removal"]
-        is_live = self.first_setup_dict.get("is_live", True)
-        self.infolabel.setText(
-            (f"FPS: {fps}"
-            f"\nRangeDoppler integration time: {num_frames_in_pd/fps:.1f} s"
-            f"\nRangeDoppler update rate: {frames_btw_pd/fps:.1f} s"
-            f"\nEnable DC Removal: {enable_dc_removal}")
-        )
-
-        liveplay_color = "#82f17e" if is_live else "#369ee4"
-        liveplay_text = "Live" if is_live else "Playback"
-
-        self.live_or_playback_label.setStyleSheet(f"""
-        QLabel {{
-            color: {liveplay_color};
-            font-size: 14pt;
-        }}
-        """)
-        self.live_or_playback_label.setText(liveplay_text)
-            
-    def set_label_curr_frame(self):
-        self.frame_lineedit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-        self.frame_buffered_label.setText(f"/ {self.curr_label_frame_max}")
-
-    def init_range_doppler_lineedit(self):
-        self.dopplermin_lineedit.setText(f"{self.doppler_axis.min_val:.2f}")
-        self.dopplermax_lineedit.setText(f"{self.doppler_axis.max_val:.2f}")
-
-        range_const_start = self.first_setup_dict.get("default_start_range", 0)
-        if range_const_start > 0:
-            self.rangemin_lineedit.setText(f"{range_const_start:.2f}")
-        else:
-            self.rangemin_lineedit.setText(f"{self.range_axis.min_val:.2f}")
-        self.rangemax_lineedit.setText(f"{self.range_axis.max_val:.2f}")
-
-        self.zmin_lineedit.setText(f"{self.power_axis.curr_min_val:.2f}")
-        self.zmax_lineedit.setText(f"{self.power_axis.curr_max_val:.2f}")
-
-    def limits_edited(self):
-        if not self.initialized:
-            return
-
-        rangemin = float(self.rangemin_lineedit.text())
-        rangemax = float(self.rangemax_lineedit.text())
-        dopplermin = float(self.dopplermin_lineedit.text())
-        dopplermax = float(self.dopplermax_lineedit.text())
-        zmin = float(self.zmin_lineedit.text())
-        zmax = float(self.zmax_lineedit.text())
-
-        # ensure the new limits are valid
-        if rangemin < rangemax and dopplermin < dopplermax and zmin < zmax:
-            for plot in self.plot_dict.values():
-                plot.change_xlims(rangemin, rangemax)
-                plot.change_ylims(dopplermin, dopplermax)
-                plot.change_zlims(zmin, zmax)
-        else:
-            # reset line edits
-            self.rangemin_lineedit.setText(f"{self.range_axis.min_val:.2f}")
-            self.rangemax_lineedit.setText(f"{self.range_axis.max_val:.2f}")
-            self.dopplermin_lineedit.setText(f"{self.doppler_axis.min_val:.2f}")
-            self.dopplermax_lineedit.setText(f"{self.doppler_axis.max_val:.2f}")
-            self.zmin_lineedit.setText(f"{self.power_axis.curr_min_val:.2f}")
-            self.zmax_lineedit.setText(f"{self.power_axis.curr_max_val:.2f}")
-
-    def keyPressEvent(self, event: pg.QtGui.QKeyEvent):
-        if event.key() == QtCore.Qt.Key_Space:
-            self.toggle_pause()
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Left:
-            self.move_frame(-1)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Right:
-            self.move_frame(1)
-            return True
-        
-        elif event.key() == QtCore.Qt.Key_Z:
-            self.set_cam_state(CameraState.ORTHO_Z)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_X:
-            self.set_cam_state(CameraState.ORTHO_X)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Y:
-            self.set_cam_state(CameraState.ORTHO_Y)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_R:
-            self.set_cam_state(CameraState.DEFAULT)
-            return True
-
-        return False
-
-    def set_cam_state(self, state: CameraState):
-        for plot in self.plot_dict.values():
-            plot.switch_cam_state(state)
-
-    def move_frame(self, direction: int):
-        if not self.initialized or len(self.rd_plot_data_buffer) <= 1:
-            return
-        self.paused = True
-        self.curr_data_frame_inx += direction
-        if self.curr_data_frame_inx < 0:
-            self.curr_data_frame_inx = 0
-        elif self.curr_data_frame_inx >= len(self.rd_plot_data_buffer):
-            self.curr_data_frame_inx = len(self.rd_plot_data_buffer) - 1
-
-        self.draw_data_frame(self.rd_plot_data_buffer[self.curr_data_frame_inx])
-        self.frame_lineedit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-
-    def toggle_pause(self):
-        if not self.initialized:
-            return
-        self.paused = not self.paused
-
-        if not self.paused:
-            self.update()
-
-    def start_event_loop(self):
-        self.app.exec_()
-
-    def exit(self):
-        if self.shm_on_exit is not None:
-            self.shm_on_exit()
-        pg.exit()
-
-    def change_range_lims(self, xlim_min, xlim_max):
-        if self.range_axis.min_val != xlim_min or self.range_axis.max_val != xlim_max:
-            for plot in self.plot_dict.values():
-                plot.change_xlims(xlim_min, xlim_max)
-    
-    def change_doppler_lims(self, ylim_min, ylim_max):
-        if self.doppler_axis.min_val != ylim_min or self.doppler_axis.max_val != ylim_max:
-            for plot in self.plot_dict.values():
-                plot.change_ylims(ylim_min, ylim_max)
-
-    def plot_or_make_new(self, txrx: tuple[int, int]):
-        if txrx in self.plot_dict:
-            return self.plot_dict[txrx]
-
-        new_plot = Matrix3DPlot(self.range_axis, self.doppler_axis, self.power_axis, 
-                                self.get_title_string(txrx[0], txrx[1]), axis_as_reference=True)
-        self.plot_dict[txrx] = new_plot
-
-        self.gridLayout.addWidget(new_plot.local_view, txrx[0], txrx[1])
-        new_plot.initialize_plot()
-
-        return new_plot
-
-    def receive_data(self, data: RDRawPlotData | dict):
-
-        # setup
-        if isinstance(data, dict):
-            self.first_setup_dict = data
-            self.set_label_info()
-            if "fps" in data and "num_frames_in_pd" in data:
-                fps = data["fps"]
-                framespd = data["num_frames_in_pd"]
-                self.waiting_label.setText(f"Waiting for data... expected {int(framespd/fps)} seconds after start")
-            if "num_saved_frames" in data:
-                self.num_saved_frames = data["num_saved_frames"]
-                if self.num_saved_frames < 0:
-                    self.num_saved_frames = 100_000
-                elif self.num_saved_frames < 1:
-                    self.num_saved_frames = 1
-
-            return
-
-        # data
-        if self.rd_setup is None:
-            self.rd_setup = data.RDRawSetup
-        
-        if self.first_timestamp is None:
-            self.first_timestamp = data.timestamp
-
-        self.rd_plot_data_buffer.append(data)
-        self.frame_received_counter += 1
-
-    def update(self):
-        if not len(self.rd_plot_data_buffer):
-            return
-
-        if not self.paused:
-            self.curr_data_frame_inx = len(self.rd_plot_data_buffer) - 1
-            if not (self.rd_plot_data is self.rd_plot_data_buffer[self.curr_data_frame_inx]):
-                self.draw_data_frame(self.rd_plot_data_buffer[self.curr_data_frame_inx])
-
-        # Limit the buffer size to avoid memory issues
-        bufflim = self.num_saved_frames + 100
-        if len(self.rd_plot_data_buffer) > bufflim:
-            oldlen = len(self.rd_plot_data_buffer)
-            self.rd_plot_data_buffer = self.rd_plot_data_buffer[-self.num_saved_frames:]
-            num_removed = oldlen - len(self.rd_plot_data_buffer)
-            self.frame_dropped_counter += num_removed
-            self.curr_data_frame_inx = np.clip(self.curr_data_frame_inx-num_removed, 0, len(self.rd_plot_data_buffer)-1)
-            self.set_label_curr_frame()
-
-        if self.curr_label_frame_max != len(self.rd_plot_data_buffer):
-            self.curr_label_frame_max = len(self.rd_plot_data_buffer)
-            self.set_label_curr_frame()
-
-    def initialize_axes(self):
-        self.x_lim_vec = np.array([0, self.rd_setup.num_bins_range * self.rd_setup.bin_length]) + self.rd_setup.range_offset
-        self.y_lim_vec = np.array([-self.rd_setup.num_bins_doppler / 2, self.rd_setup.num_bins_doppler / 2 - 1]) * (self.rd_setup.fps / self.rd_setup.fft_size)
-        self.z_lim_vec = self.rd_setup.zlim_vec
-
-        if not self.z_lim_vec.size == 2:
-            self.z_lim_vec = np.array([-70.0, 10.0])
-
-        self.range_axis = AxisConfig("Range", "m", self.x_lim_vec[0], self.x_lim_vec[1], num_bins=self.rd_setup.num_bins_range)
-        self.doppler_axis = AxisConfig("Doppler", "Hz", self.y_lim_vec[0], self.y_lim_vec[1], num_bins=self.rd_setup.num_bins_doppler)
-        self.power_axis = AxisConfig("Power", "dB", self.z_lim_vec[0], self.z_lim_vec[1], num_bins=10)
-
-        self.gridLayout.removeWidget(self.waiting_label)
-        self.waiting_label.hide()
-
-        self.test_num_loops = 5
-
-        self.init_range_doppler_lineedit()
-
-        self.initialized = True
-
-    def draw_data_frame(self, frame: RDRawPlotData):
-        if not self.initialized:
-            self.initialize_axes()
-
-        self.rd_plot_data = frame
-        for txrx in frame.rd_dict_data.keys():
-            plot = self.plot_or_make_new(txrx)
-            data_slice = frame.rd_dict_data[txrx]
-
-            if data_slice is None:
+        self.range_cut.set_title("Range cut", f"at {self.doppler_axis.values[di]:.2f} Hz")
+        self.doppler_cut.set_title("Doppler cut", f"at {self.range_axis.values[ri]:.2f} m")
+        for key, data in frame.rd_dict_data.items():
+            if data is None or not self.range_cut.has_series(key):
                 continue
+            self.range_cut.set_data(key, self.range_axis.values[:data.shape[0]], data[:, di])
+            self.doppler_cut.set_data(key, self.doppler_axis.values[:data.shape[1]], data[ri, :])
+        self.range_cut.refresh_readout()
+        self.doppler_cut.refresh_readout()
 
-            # Update the plot with the new data
-            plot.update_data(data_slice)
+    # --------------------------------------------------------------- settings
 
-        if not self.did_first_lims_change:
-            self.did_first_lims_change = True
+    def _mode_widgets(self):
+        self.wire_row.setEnabled(self.mode == SURFACE)
 
-            if "default_start_range" in self.first_setup_dict:
-                self.rangemin_lineedit.setText(f"{self.first_setup_dict['default_start_range']:.2f}")
+    def _view_changed(self, mode: str):
+        self.mode = mode
+        self.set_pref("view", mode)
+        self._mode_widgets()
+        if self.setup is not None:
+            # a heatmap zoomed out past the data would leave limits the surfaces can't show
+            self.range_edit.set_values(*self.range_axis.clamp(self.range_edit.values()))
+            self.doppler_edit.set_values(*self.doppler_axis.clamp(self.doppler_edit.values()))
+            self._layout()
+            self._limits_changed()
+            self.redraw()
 
-            if "x_lim_vec" in self.first_setup_dict:
-                self.rangemin_lineedit.setText(f"{self.first_setup_dict['x_lim_vec'][0]:.2f}")
-                self.rangemax_lineedit.setText(f"{self.first_setup_dict['x_lim_vec'][1]:.2f}")
-            if "y_lim_vec" in self.first_setup_dict:
-                self.dopplermin_lineedit.setText(f"{self.first_setup_dict['y_lim_vec'][0]:.2f}")
-                self.dopplermax_lineedit.setText(f"{self.first_setup_dict['y_lim_vec'][1]:.2f}")
-            
-            self.limits_edited()
+    def _limits_changed(self):
+        if self.range_axis is None:
+            return
+        rlo, rhi = self.range_edit.values()
+        dlo, dhi = self.doppler_edit.values()
+        self.maps.set_view((dlo, dhi), (rlo, rhi))
+        self.range_cut.set_x_range(rlo, rhi)
+        self.doppler_cut.set_x_range(dlo, dhi)
+        plo, phi = self.power_edit.values()
+        for cut in (self.range_cut, self.doppler_cut):
+            cut.set_y_range(plo, phi)
+        if self.follow:
+            self.redraw()
 
-        self.set_label_curr_frame()
-        self.set_label_time()
+    def _maps_zoomed(self, x_range, y_range):
+        self.doppler_edit.set_values(*x_range)
+        self.range_edit.set_values(*y_range)
+        self.range_cut.set_x_range(*y_range)
+        self.doppler_cut.set_x_range(*x_range)
 
-    def get_title_string(self, tx_channel, rx_channel):
-        if self.rd_plot_data.trx_mask[0, 1] == ALL_TX_OFF:
-            # Check for AllTxOff
-            return f"RangeDoppler - TXOff{tx_channel-1}RX{rx_channel-1}"
-         
-        return f"RangeDoppler - TX{tx_channel}RX{rx_channel}"
+    def _power_changed(self, lo: float, hi: float):
+        self.maps.set_levels(lo, hi)
+        for cut in (self.range_cut, self.doppler_cut):
+            cut.set_y_range(lo, hi)
 
+    def _colorbar_dragged(self, lo: float, hi: float):
+        self.power_edit.set_values(lo, hi)
+        for cut in (self.range_cut, self.doppler_cut):
+            cut.set_y_range(lo, hi)
+
+    def _wire_changed(self, on: bool):
+        self.wireframe = on
+        self.set_pref("wireframe", on)
+        self.maps.set_wireframe(on)
+
+    def _cuts_changed(self, on: bool):
+        self.show_cuts = on
+        self.set_pref("cuts", on)
+        self.cut_grid.setVisible(on)
+        self.redraw()
+
+    def _follow_changed(self, on: bool):
+        self.follow = on
+        self.set_pref("follow", on)
+        self.redraw()
+
+    def _cell_clicked(self, doppler: float, rng: float):
+        self.cut = (rng, doppler)
+        self.follow_sw.setChecked(False)
+        self.redraw()
+
+    def _move_cut(self, d_range: int, d_doppler: int):
+        if self.cut is None:
+            return
+        r, d = self.range_axis.values, self.doppler_axis.values
+        ri = int(np.clip(self.range_axis.index(self.cut[0]) + d_range, 0, r.size - 1))
+        di = int(np.clip(self.doppler_axis.index(self.cut[1]) + d_doppler, 0, d.size - 1))
+        self.cut = (float(r[ri]), float(d[di]))
+        self.follow_sw.setChecked(False)
+        self.redraw()
+
+    def reset_view(self):
+        if self.range_axis is None:
+            return
+        self.range_edit.reset(emit=False)
+        self.doppler_edit.reset(emit=False)
+        self.power_edit.reset()
+        self._limits_changed()
+        self.maps.reset_camera()
+
+    def on_key(self, event) -> bool:
+        key = event.key()
+        if self.maps.camera_key(key):
+            return True
+        if self.mode == HEATMAP and key in (Qt.Key_W, Qt.Key_A, Qt.Key_S, Qt.Key_D):
+            self._move_cut(*{Qt.Key_W: (1, 0), Qt.Key_S: (-1, 0), Qt.Key_A: (0, -1), Qt.Key_D: (0, 1)}[key])
+            return True
+        return False

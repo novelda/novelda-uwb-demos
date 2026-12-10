@@ -1,0 +1,18 @@
+<graph xmlns="urn:novelda:signalflow:graph:1.0">
+
+	<!-- Camera recording next to a live demo run, run by NoveldaUtils/VidRecorder/video_rec_proc.py -->
+	<configuration>
+		<parameters>
+			<file>CameraSource.par</file>
+		</parameters>
+	</configuration>
+
+	<!-- Python node CameraSource/CameraSource_node.py, parameters in the [cameraSource] section -->
+	<processing defaultImpl="PYTHON">
+		<CameraSource.CameraSource_node.CameraSource impl="PYTHON" section="cameraSource"/>
+	</processing>
+
+	<connections>
+		<CameraSource.CameraSource_node.CameraSource/>
+	</connections>
+</graph>

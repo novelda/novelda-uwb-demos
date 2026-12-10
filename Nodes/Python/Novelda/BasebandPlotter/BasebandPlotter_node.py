@@ -1,196 +1,114 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
-import sys
-import subprocess
-import time
-import os
-import tempfile
 import numpy as np
-from pathlib import Path
 
 import PySignalFlow as psf
 
-from Utils.sharedmem_handler import SharedMemSender
-from BasebandPlotter.BasebandPlotter_plotter import BasebandDataFrame
+from BasebandPlotter.baseband_data import BasebandDataFrame, BasebandParams
+from NoveldaUtils.misc import get_radar_statechanges_from_buff
+from NoveldaUtils.node_params import as_bool, as_float, as_int, as_ints, as_pair, as_text, read_params
+from NoveldaUtils.plotter_process import PlotterNode
+from NoveldaUtils.semantics import *
 
-from Utils.semantics import *
+# parameter -> how it is read into the field of BasebandParams with the same name
+PARAM_READERS = {
+    "FPS": as_float,
+    "RangeOffset": as_float,
+    "BinLength": as_float,
+    "MaxBufferedFrames": as_int,
+    "GraphicsUpdateFreq": as_int,
+    "IsLive": as_bool,
+    "PlotLinearScale": as_bool,
+    "DCRemoval": as_bool,
+    "XLimVec": as_pair,
+    "YLimVec": as_pair,
+    "ModuleType": as_text,
+    "VideoFilePath": as_text,
+    "VideoSyncPath": as_text,
+    "VideoCameraDelay_ms": as_int,
+    # RadarSource parameters for the info box
+    "PulsePeriod": as_int,
+    "MframesPerPulse": as_int,
+    "PulsesPerIteration": as_int,
+    "TxPower": as_int,
+    "IterationsPerFrame": as_int,
+    "TxChannelSequence": as_ints,
+}
 
-class BasebandPlotter:
+
+class BasebandPlotter(PlotterNode):
+    plotter_name = "BasebandPlotter"
+
     def __init__(self, *_):
-        self.initialized = False
-
-        self.plot_linear_scale = False
-
-        self.num_frames_in_pd = 0
-        self.frames_between_pd = 0
-        self.fps = 1
-        self.enable_dc_removal = False
-        self.plot_linear_scale = False
-        self.is_live = True
-
-        self.y_lim_vec = np.array([-70.0, 40.0])
+        self.params = BasebandParams()
+        self._warned_if_data = False
 
     def set_parameters(self, context, params, sections):
         for section in sections:
-            if section not in params:
-                continue
-            curr_sec = params[section]
+            if section in params:
+                read_params(self.params, params[section], PARAM_READERS)
 
-            if "FPS" in curr_sec:
-                self.fps = float(np.array(curr_sec["FPS"])[0])
-            if "YLimVec" in curr_sec:
-                try:
-                    newylim = np.array(curr_sec["YLimVec"])
-                    if newylim.size == 2:
-                        self.y_lim_vec = newylim
-                except Exception as e:
-                    pass
-            if "RangeOffset" in curr_sec:
-                self.range_offset = float(np.array(curr_sec["RangeOffset"])[0])
-            if "BinLength" in curr_sec:
-                self.bin_length = float(np.array(curr_sec["BinLength"])[0])
-            if "MaxBufferedFrames" in curr_sec:
-                self.num_saved_frames = int(np.array(curr_sec["MaxBufferedFrames"])[0])
-            if "IsLive" in curr_sec:
-                self.is_live = np.array(curr_sec["IsLive"], dtype=bool)[0]
-            if "XLimVec" in curr_sec:
-                try:
-                    newxlim = np.array(curr_sec["XLimVec"])
-                    if newxlim.size == 2:
-                        self.x_lim_vec = newxlim
-                except Exception as e:
-                    pass
-            if "TxChannelSequence" in curr_sec:
-                self.tx_channel_sequence = np.array(curr_sec["TxChannelSequence"], dtype=int)
-            if "RxMaskSequence" in curr_sec:
-                self.rx_mask_sequence = np.array(curr_sec["RxMaskSequence"], dtype=int)
-            if "PlotLinearScale" in curr_sec:
-                self.plot_linear_scale = np.array(curr_sec["PlotLinearScale"], dtype=bool)[0]
-            if "DCRemoval" in curr_sec:
-                self.enable_dc_removal = np.array(curr_sec["DCRemoval"], dtype=bool)[0]
-                
+    def _has_range_params(self) -> bool:
+        return self.params.RangeOffset is not None and self.params.BinLength is not None
+
     def buildup(self):
-
-        self.shm_blocksize = 1_000_000 # change later to a more dynamic size
-        self.shm_numblocks = 20 # to be able to keep up with high fps
-
-        self.sharedmem_sender = SharedMemSender(self.shm_blocksize, self.shm_numblocks, verbose=True)
-
-        closesig_file = tempfile.NamedTemporaryFile(prefix="x7_run_", delete=False)
-        self.close_path = closesig_file.name
-        closesig_file.close()
-
-        # start plotting process
-        worker_script = str(Path(__file__).resolve().parent / "x7plotting_proc_runner.py")
-        self.plotting_process = subprocess.Popen([
-            sys.executable,  # Use the same Python executable
-            worker_script,
-            self.sharedmem_sender.sharedmem.name,
-            f"{self.shm_blocksize}",
-            f"{self.shm_numblocks}",
-            self.close_path
-        ], stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
-
-        for line in self.plotting_process.stdout:
-            if line.strip() == "PLOTTING_PROCESS_READY":
-                break
-            
-        param_dict = {
-            "fps" : self.fps,
-            "range_offset" : self.range_offset,
-            "bin_length" : self.bin_length,
-            "num_saved_frames" : self.num_saved_frames,
-            "is_live" : self.is_live,
-            "plot_linear_scale" : self.plot_linear_scale,
-            "enable_dc_removal" : self.enable_dc_removal,
-            "default_start_range" : 0.4
-        }
-
-        if hasattr(self, "x_lim_vec"):
-            if self.x_lim_vec.size == 2:
-                param_dict["x_lim_vec"] = self.x_lim_vec
-
-        if hasattr(self, "y_lim_vec"):
-            if self.y_lim_vec.size == 2:
-                param_dict["y_lim_vec"] = self.y_lim_vec
-
-        self.send_data(param_dict)
-
-    def send_data(self, data):
-        max_wait = 2
-        now = time.time()
-        while not self.sharedmem_sender.send_data(data): # busy wait for max speed for huge playback files
-            if time.time() - now > max_wait:
-                print("Shared memory sender timed out, exiting process")
-                self.teardown()
-                return
-
-    def teardown(self):
-        max_wait = 2
-        now = time.time()
-        while not self.sharedmem_sender.are_all_read():
-            time.sleep(0.1)
-            if time.time() - now > max_wait:
-                break
-
-        if os.path.exists(self.close_path):
-            os.remove(self.close_path)
-        self.sharedmem_sender.cleanup()
+        # 40 blocks, to keep up with a high frame rate
+        self.start_plotter(100_000, 40, self.params if self._has_range_params() else None)
 
     def process(self, sf):
+        if self.plotter_closed():
+            return None, psf.ProcessResult.EndOfData
 
-        # Exit if plotting subprocess has closed
-        if self.plotting_process.poll() is not None:
-            return None, psf.ProcessResult.EndOfData
-        
-        if not self.sharedmem_sender.check_buff_exists():
-            return None, psf.ProcessResult.EndOfData
+        # without RangeOffset and BinLength in the parameters, the radar source publishes them
+        if not self._has_range_params():
+            bin_length, range_offset, _ = get_radar_statechanges_from_buff(sf)
+            if bin_length is not None and range_offset is not None:
+                self.params.RangeOffset = range_offset
+                self.params.BinLength = bin_length
+                self.send_data(self.params)
 
         for i in range(len(sf)):
             frame = sf[i]
-            
-            trx_mask = np.asarray(frame[SIGNAL_SEMANTIC_RADAR_X7][ARRAY_SEMANTIC_RADAR_TRXMASK])[0]
+            if SIGNAL_SEMANTIC_RADAR_X7 not in frame:
+                continue
 
-            chipnum, txactive, rxmask = trx_mask
+            x7_signal = frame[SIGNAL_SEMANTIC_RADAR_X7]
+            trx_mask = np.asarray(x7_signal[ARRAY_SEMANTIC_RADAR_TRXMASK])[0]
+            # Python ints, as dict keys they pickle smaller and faster than numpy scalars
+            chipnum, txactive, rxmask = trx_mask.tolist()
 
-            # determine type
-            data = None
-            iscomplex = False
-            if ARRAY_SEMANTIC_BBIQ_FLOAT32 in frame[SIGNAL_SEMANTIC_RADAR_X7]:
-                data = np.asarray(frame[SIGNAL_SEMANTIC_RADAR_X7][ARRAY_SEMANTIC_BBIQ_FLOAT32])
-                iscomplex = True
-            elif ARRAY_SEMANTIC_RF_FLOAT32 in frame[SIGNAL_SEMANTIC_RADAR_X7]:
-                data = np.asarray(frame[SIGNAL_SEMANTIC_RADAR_X7][ARRAY_SEMANTIC_RF_FLOAT32])
+            amplitudes = {}
+            if ARRAY_SEMANTIC_BBIQ_FLOAT32 in x7_signal:
+                data = np.asarray(x7_signal[ARRAY_SEMANTIC_BBIQ_FLOAT32])
+                # data has only the active receivers, in order, so its row is not the receiver
+                # number when only Rx1 is active (rxmask == 2)
+                active_rx = [rx for rx in (0, 1) if rxmask & (1 << rx)]
+                if active_rx:
+                    # |I + jQ| of all receivers in one call. The data is float32, I and Q go into
+                    # a complex64 array without the 1j * Q and I + jQ temporaries.
+                    iq = np.empty((data.shape[0], data.shape[-1]), dtype=np.complex64)
+                    iq.real = data[:, 0, :]
+                    iq.imag = data[:, 1, :]
+                    amplitude = np.abs(iq)
+                    for row, rx in enumerate(active_rx):
+                        amplitudes[(chipnum, txactive, rx)] = amplitude[row]
+            elif ARRAY_SEMANTIC_RF_FLOAT32 in x7_signal:
+                if not self._warned_if_data:
+                    self._warned_if_data = True
+                    print("BasebandPlotter: the radar frames have IF data, which is not plotted")
+                continue
             else:
                 raise RuntimeError("There is no data in the radar frame.")
 
-            # construct output dict
-            # (chipnum, txactive, rxactive) -> data
-            out_dict = {}
-            for rx in [1, 2]:
-
-                rx_active = None
-
-                if rxmask & rx:
-                    rx_active = rx-1
-                else:
-                    continue
-
-                if iscomplex:
-                    out_dict[(chipnum, txactive, rx_active)] = \
-                        np.abs(data[rx_active, 0, :] + 1j * data[rx_active, 1, :])
-                else:
-                    print("IF data plotting not supported")
-            
-            bbframe = BasebandDataFrame(
-                power_data_dict=out_dict,
+            self.send_data(BasebandDataFrame(
+                power_data_dict=amplitudes,
                 db_data_dict={},
                 trx_vec=trx_mask,
                 timestamp=frame.timestamp,
-                seq_num=frame.sequence_number
-            )
-
-            self.send_data(bbframe)
-
+                seq_num=frame.sequence_number,
+            ))
 
         return None, psf.ProcessResult.Continue

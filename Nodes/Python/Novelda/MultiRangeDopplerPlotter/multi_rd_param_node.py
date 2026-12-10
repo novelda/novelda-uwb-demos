@@ -1,22 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import numpy as np
 
 import PySignalFlow as psf
 
-from Utils.semantics import *
+from NoveldaUtils.misc import get_radar_statechanges_from_buff
+from NoveldaUtils.semantics import *
 
 class MultiRDParamNode:
     def __init__(self, *_):
 
         self.sent_parameters = False
 
-        self.range_offset = 0.0
-        self.bin_length = 0.0
+        self.range_offset = None
+        self.bin_length = None
         self.fps = 0.0
         self.fft_size = 0
         self.az_beam_angles = np.array([], dtype=float)
-        self.convert2Pwr = False
+        self.convert2Pwr = True
 
     def set_parameters(self, context, params, sections):
         for section in sections:
@@ -48,32 +52,75 @@ class MultiRDParamNode:
 
     def process(self, sf):
 
-        timestamp = sf[0].timestamp
-        sequence_number = sf[0].sequence_number
+        if self.range_offset is None or self.bin_length is None:
+            bin_length, range_offset, num_bins = get_radar_statechanges_from_buff(sf)
+            if bin_length is not None and range_offset is not None:
+                self.range_offset = range_offset
+                self.bin_length = bin_length
+                self.buildup()
+        
+        for i in range(len(sf)):
 
-        data_arrsem = None
+            frame = sf[i]
+            if frame is None or SIGNAL_SEMANTIC_RANGEDOPPLER not in frame:
+                continue
 
-        if ARRAY_SEMANTIC_RANGEDOPPLERPOWER_4D in sf[0][SIGNAL_SEMANTIC_RANGEDOPPLER]:
-            data_arrsem = ARRAY_SEMANTIC_RANGEDOPPLERPOWER_4D
-        elif ARRAY_SEMANTIC_RANGEDOPPLERPOWER_IQ_4D in sf[0][SIGNAL_SEMANTIC_RANGEDOPPLER]:
-            data_arrsem = ARRAY_SEMANTIC_RANGEDOPPLERPOWER_IQ_4D
-        else:
-            raise RuntimeError("Wrong signal/array semantic in frame")
+            timestamp = frame.timestamp
+            sequence_number = frame.sequence_number
 
-        out = {
-            "timestamp": timestamp,
-            "sequence_number": sequence_number,
-            "state_changes": [],
-            "signals": {
-                SIGSEM_RADAR_PARAMETERS: {
-                    ARRSEM_RD_BEAM_PARAMS : self.param_vec
-                },
-                SIGNAL_SEMANTIC_RANGEDOPPLER: {
-                    data_arrsem: np.array(sf[0][SIGNAL_SEMANTIC_RANGEDOPPLER][data_arrsem])
+            # decide is it X7 beamed RD or X4 RD
+
+            if ARRAY_SEMANTIC_RANGEDOPPLERPOWER_4D in frame[SIGNAL_SEMANTIC_RANGEDOPPLER] or \
+                ARRAY_SEMANTIC_RANGEDOPPLERPOWER_IQ_4D in frame[SIGNAL_SEMANTIC_RANGEDOPPLER]:
+
+                data_arrsem = None
+
+                if ARRAY_SEMANTIC_RANGEDOPPLERPOWER_4D in frame[SIGNAL_SEMANTIC_RANGEDOPPLER]:
+                    data_arrsem = ARRAY_SEMANTIC_RANGEDOPPLERPOWER_4D
+                elif ARRAY_SEMANTIC_RANGEDOPPLERPOWER_IQ_4D in frame[SIGNAL_SEMANTIC_RANGEDOPPLER]:
+                    data_arrsem = ARRAY_SEMANTIC_RANGEDOPPLERPOWER_IQ_4D
+                else:
+                    raise RuntimeError("Wrong signal/array semantic in frame")
+
+                # np.asarray, no copy: PySignalFlow copies the returned arrays into the
+                # output frame before process returns, while the input frame still exists
+                out = {
+                    "timestamp": timestamp,
+                    "sequence_number": sequence_number,
+                    "state_changes": [],
+                    "signals": {
+                        SIGSEM_RADAR_PARAMETERS: {
+                            ARRSEM_RD_BEAM_PARAMS : self.param_vec
+                        },
+                        SIGNAL_SEMANTIC_RANGEDOPPLER: {
+                            data_arrsem: np.asarray(frame[SIGNAL_SEMANTIC_RANGEDOPPLER][data_arrsem])
+                        }
+                    }
                 }
-            }
-        }
 
-        self.sent_parameters = True
+            else:
+                data_arrsem = None
+                if self.convert2Pwr:
+                    data_arrsem = ARRAY_SEMANTIC_RANGEDOPPLER_POWER_AGGREGATED_RAWCHANNELS
+                else:
+                    data_arrsem = ARRAY_SEMANTIC_RANGEDOPPLER_IQ_AGGREGATED_RAWCHANNELS
+                # np.asarray, no copy, as above
+                out = {
+                    "timestamp": timestamp,
+                    "sequence_number": sequence_number,
+                    "state_changes": [],
+                    "signals": {
+                        SIGSEM_RADAR_PARAMETERS: {
+                            ARRSEM_RD_BEAM_PARAMS : self.param_vec
+                        },
+                        SIGNAL_SEMANTIC_RANGEDOPPLER: {
+                            data_arrsem: np.asarray(frame[SIGNAL_SEMANTIC_RANGEDOPPLER][data_arrsem])
+                        }
+                    }
+                }
 
-        return out, psf.ProcessResult.Continue
+            self.sent_parameters = True
+
+            return out, psf.ProcessResult.Continue
+        
+        return None, psf.ProcessResult.Break

@@ -1,0 +1,61 @@
+{
+    "Source" : "Live",
+    "BA22FirmwarePath" : "",
+
+    "DoRecording" : false,
+    "RecordingDirectory" : "",
+    "RecordingPrefix" : "ULPP_",
+
+    "public.Mode0": {
+      "DetectionZoneXYPoints" : "{0.0, 0.5}, {1.0, 0.5}, {1.0, -0.5}, {0.0, -0.5}",
+      "ThresholdLevelAdjustment_Linear" : "1.0",
+      "ConfidenceValues" : "{30, 80, 75, 25}",
+      "WeightCoherentIntegration" : "0.6",
+      "DCEstimationSmoothCoeff" : "0.2"
+    },
+
+    "public.Mode1": {
+      "DetectionZoneXYPoints" : "{0.5, 1.0}, {2.0, 1.5}, {2.0, -1.5}, {0.5, -1.0}",
+      "ThresholdLevelAdjustment_Linear" : "1.0",
+      "ConfidenceValues" : "{30, 80, 75, 25}",
+      "WeightCoherentIntegration" : "0.6",
+      "DCEstimationSmoothCoeff" : "0.2"
+    },
+
+    "public.Algorithm": {
+      "SecondsToWaitLeaveMode1" : "2.0",
+
+      "MaxNumDetections" : "1",
+      "SendOutputOnPresenceChangeOnly" : "false",
+      "ToggleX7GPIOSignal" : "true",
+      "EnableSignalFrameSending" : "true",
+      "PowerModeScheme" : "1u8",
+
+      "NumFastFramesOnSwitch" : "4",
+      "FastFPSOnSwitch" : "32.0"
+    },
+
+$radar_source,
+
+    "ULPPPlottingParameters": {
+      "ShowFOVLines": "true",
+      "InvertedTopView": "false",
+      "TopViewMaxRange_m" : "6",
+
+      "TimePlotsHistory" : "120",
+
+      "RangeLimVec_Mode0": "{}",
+      "PowerLimVec_Mode0": "{}",
+
+      "RangeLimVec_Mode1": "{}",
+      "PowerLimVec_Mode1": "{}",
+
+      "DefaultMiddlePlot": "Range",
+      "MaxBufferedFrames": "-1",
+
+      "AccumulationWeight": "0.0",
+      "AccumulationStartRange" : "1.0"
+    },
+
+$user_config
+}

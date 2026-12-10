@@ -1,0 +1,41 @@
+{
+    "Source" : "Live",
+    "BA22FirmwarePath" : "",
+
+    "DoRecording" : false,
+    "RecordingDirectory" : "",
+    "RecordingPrefix" : "RD_raw_",
+
+    "RecordVideo" : {
+        "Enabled" : "false",
+        "ShowCameraSetup" : "true",
+        "DeviceID" : "0",
+        "FrameRate" : "0.0",
+        "VideoCodec" : "\"mp4v\"",
+        "ShowLiveVideo" : "true"
+    },
+
+    "RangeDopplerRawChannels" : {
+        "NumFramesInPD" : "50",
+        "FramesBetweenPD" : "25",
+        "FFTSize" : "64",
+        "enableDCRemoval" :"true"
+    },
+
+    "RadarSource" : {
+        "FPS" : "100.0",
+        "PulsePeriod" : "12",
+        "MframesPerPulse" : "6",
+        "PulsesPerIteration" : "35",
+        "IterationsPerFrame" : "6",
+        "TxPower" : "3",
+        "InterleavedFrames" : "5",
+        "TxChannelSequence" : "{0u16, 1u16}",
+        "RxMaskSequence" : "{3u16, 3u16}"
+    },
+
+       "RDPlottingParameters": {
+        "MaxBufferedFrames" : "-1",
+        "ZLimVec" : "{-60.0, 20.0}"
+    }
+}

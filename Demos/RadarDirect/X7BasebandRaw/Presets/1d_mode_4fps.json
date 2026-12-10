@@ -1,11 +1,19 @@
 {
-    "IsLive" : true,
+    "Source" : "Live",
     "BA22FirmwarePath" : "",
-    "PlaybackFile" : "",
 
     "DoRecording" : false,
     "RecordingDirectory" : "",
-    "RecordingPrefix" : "rec_",
+    "RecordingPrefix" : "BB_raw_",
+
+    "RecordVideo" : {
+        "Enabled" : "false",
+        "ShowCameraSetup" : "true",
+        "DeviceID" : "0",
+        "FrameRate" : "0.0",
+        "VideoCodec" : "\"mp4v\"",
+        "ShowLiveVideo" : "true"
+    },
 
     "DCRemoval" : false,
 

@@ -1,542 +1,410 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
-import time
+import bisect
+
 import numpy as np
-from dataclasses import dataclass
-from pathlib import Path
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDoubleSpinBox
 
-import os
-# Suppress Qt warnings before importing pyqtgraph
-os.environ['QT_LOGGING_RULES'] = "qt.core.qobject.connect=false"
+from NoveldaUtils.plotui import theme as th
+from NoveldaUtils.plotui.base import ALL_TX_OFF, PlotterBase, lim_vec, radar_source_rows, range_bins, range_lims
+from NoveldaUtils.plotui.plots import ColorBar, HeatmapTile, LinePlot, TileGrid
+from NoveldaUtils.plotui.widgets import Card, InfoTable, RangeEdit, Segmented, switch_row
 
-import pyqtgraph as pg
+from BasebandPlotter.baseband_data import BasebandDataFrame, BasebandParams
 
-from pyqtgraph.Qt.QtWidgets import (
-    QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QApplication, QCheckBox
-    )
-from pyqtgraph.Qt.QtGui import QDoubleValidator, QIntValidator, QIcon, QImage, QPalette, QColor
-import pyqtgraph.Qt.QtCore as QtCore
-
-from BasebandPlotter.xy_plot_widget import XY2DPlotWidget
-
-from BasebandPlotter.generatedBasebandUI import Ui_BasebandUIwin
-
-ALL_TX_OFF = 2**16-1
-
-@dataclass
-class BasebandDataFrame:
-    power_data_dict: dict[(int, int, int), np.ndarray]
-    db_data_dict: dict[(int, int, int), np.ndarray]
-    trx_vec: np.ndarray
-    timestamp: int
-    seq_num: int
-
-class KeyPressFilter(QtCore.QObject):
-    def __init__(self, callback):
-        super().__init__()
-        self._callback = callback
-
-    def eventFilter(self, obj, event: pg.QtGui.QKeyEvent):
-        if event.type() == QtCore.QEvent.KeyPress:
-            return self._callback(event)
-
-        return False
-
-class PlotMainWin(QMainWindow, Ui_BasebandUIwin):
-
-    def __init__(self, on_close_func):
-        self.on_close_func = on_close_func
-        super().__init__()
-
-        icon_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "cropped-NOVELDA-icon-192x192.png"
-
-        icon = QIcon(str(icon_fp))
-        self.setWindowIcon(icon)
-        
-    def closeEvent(self, event):
-        self.on_close_func()
-        event.accept()
-
-class BasebandPlotter:
-
-    def __init__(self, shm_on_exit=None):
-        self.plot = None
-        self.plot_linear_scale: bool = False
-        self.shm_on_exit = shm_on_exit
-        
-        self.app = None
-        self.initialized = False
-
-        self._key_filter = None
-        self.mainwin = None
-
-        self.num_saved_frames = -1
-
-        self.paused = False
-
-        self.curr_data_frame_inx = 0
-        self.curr_label_frame_max = 0
-
-        self.first_setup_dict = None
-        self.first_timestamp = None
-        self.is_live = True
-
-        self.did_first_lims_change = False
-
-        self.xaxis_vals: np.ndarray = None
-
-        self.xaxis_lims: np.ndarray = None
-        self.yaxis_lims: np.ndarray = None
-
-        self.xaxis_name: str = "Range"
-        self.xaxis_name_unit: str = "m"
-        self.yaxis_name: str = "Power"
-        self.yaxis_name_unit: str = "dB"
-        self.yaxis_name_lin_unit: str = "lin"
-
-        self.skip_n_frames = 0
-        self.skip_n_counter = 0
-        self.skip_all_to_draw = []
-        self.skip_curr_drawn = []
-
-        self.rx_plot_colors = [ "#C94848", "#43A343" ]
-
-        self.frame_received_counter = 0
-        self.frame_dropped_counter = 0
-
-        self.curr_bbif_data: BasebandDataFrame = None
-
-        # timestamp received : RDRawPlotData
-        self.bbif_plot_data_buffer: list[BasebandDataFrame] = []
-        self.per_plot_data_reg: dict[(int, int), BasebandDataFrame] = {}
-
-        # (chipnum, txactive) -> plot widget
-        self.plot_dict: dict[(int, int), XY2DPlotWidget] = {}
-
-        from PySide6.QtCore import QLocale
-        QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
-
-        logo_img_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "Novelda_logo_hvit_150dpi.png"
-        self.logo_img = QImage(str(logo_img_fp))
+# rows of the range-time image at most, more frames in the history time are skipped evenly
+MAX_HISTORY_ROWS = 500
 
 
-    def init_window(self):
-        if self.app is None:
-            self.app = QApplication([])
-        if self.mainwin is not None:
-            return
-        
-        self.app.setStyle('Fusion')
-        pal = QPalette()
-        base_bg = QColor("#3A3E44")   # window/background
-        alt_bg  = QColor("#2A2D30")   # alternate
-        text_fg = QColor('#E6E6E6')   # text/fg
-
-        pal.setColor(QPalette.Window, base_bg)
-        pal.setColor(QPalette.Base, base_bg)
-        pal.setColor(QPalette.AlternateBase, alt_bg)
-        pal.setColor(QPalette.Button, base_bg)
-        pal.setColor(QPalette.ToolTipBase, base_bg)
-
-        pal.setColor(QPalette.WindowText, text_fg)
-        pal.setColor(QPalette.Text, text_fg)
-        pal.setColor(QPalette.ButtonText, text_fg)
-        pal.setColor(QPalette.ToolTipText, text_fg)
-
-        self.app.setPalette(pal)
-
-        self.mainwin = PlotMainWin(self.exit)
-        self.mainwin.setWindowTitle("Baseband Plotter")
-
-        self.mainwin.setupUi(self.mainwin)
-
-        # self.infolabel.setStyleSheet(f"""
-        #     QLabel {{
-        #         color: #b1b7c0;
-        #         font-size: 10pt;
-        #     }}
-        # """)
-
-        self.mainwin.hotkeyLabel.setText("Space: play/pause"
-                                   "\nLeft/Right Arrow: change current RD plot"
-                                   "\nLeft Click: mark nearest point"
-                                   "\nA/D: move marker")
+def _db(amplitude: np.ndarray) -> np.ndarray:
+    return 20 * np.log10(amplitude + 1e-16)
 
 
-        self.mainwin.logoLabel.setPixmap(pg.QtGui.QPixmap.fromImage(self.logo_img).scaledToWidth(100, QtCore.Qt.SmoothTransformation))
-        img_ar = self.logo_img.width() / self.logo_img.height()
+class BasebandPlotter(PlotterBase):
+    """The baseband amplitude over range, one plot per (chip, TX) with a line per RX. Below
+    them an optional range-time image of the last seconds, and a max hold line."""
 
-        # -----------------
+    title = "Baseband Raw"
+    settings_name = "Baseband"
+    params_class = BasebandParams
 
-        self.mainwin.linearScaleCheckbox.stateChanged.connect(self.lin_db_checkbox_changed)
-        self.mainwin.resetLimitsBtn.clicked.connect(self.reset_limits)
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # (chip, tx) -> numbers of the buffered frames of it, ascending.
+        # Frame number = index in frames + removed.
+        self.tx_frame_nums: dict[tuple[int, int], list[int]] = {}
+        self.tiles: dict[tuple[int, int], LinePlot] = {}
+        self.history_tiles: dict[tuple[int, int], HeatmapTile] = {}
+        # (chip, tx) -> the frame its plot shows
+        self.shown: dict[tuple[int, int], BasebandDataFrame] = {}
+        self.range_vals: np.ndarray = None
+        self.db_lims = (-70.0, 40.0)
+        self.lin_lims: tuple[float, float] = None
+        # (chip, tx) -> (frame numbers, {rx: their amplitudes as one array}, {rx: the same in dB})
+        # of the last history window, the next window reuses the rows that are still in it
+        self._win_cache: dict = {}
+        self._resetting = False
 
-        # connect line edits to limits_edited
-        self.mainwin.rangeMinLEdit.returnPressed.connect(self.limits_edited)
-        self.mainwin.rangeMaxLEdit.returnPressed.connect(self.limits_edited)
-        self.mainwin.powerMaxLEdit.returnPressed.connect(self.limits_edited)
-        self.mainwin.powerMinLEdit.returnPressed.connect(self.limits_edited)
-        self.mainwin.currFrameLEdit.returnPressed.connect(self.frame_edited)
+    # ---------------------------------------------------------------------- ui
 
-        doubleValid = QDoubleValidator()
-        self.mainwin.rangeMinLEdit.setValidator(doubleValid)
-        self.mainwin.rangeMaxLEdit.setValidator(doubleValid)
-        self.mainwin.powerMinLEdit.setValidator(doubleValid)
-        self.mainwin.powerMaxLEdit.setValidator(doubleValid)
+    def build_ui(self):
+        self.linear = self.pref("linear", False)
+        self.show_history = self.pref("history", False)
+        self.max_hold = self.pref("max_hold", False)
+        self.auto_y = self.pref("auto_y", False)
+        self.history_s = self.pref("history_s", 5.0)
+        self.history_rx = self.pref("history_rx", 0)
 
-        self.mainwin.currFrameLEdit.setValidator(QIntValidator(1, 1_000_000_000))
+        self.profile_grid = TileGrid()
+        self.history_grid = TileGrid()
+        self.win.plot_lay.addWidget(self.profile_grid, 3)
+        self.win.plot_lay.addWidget(self.history_grid, 2)
+        self.history_grid.setVisible(self.show_history)
 
-        screen_size = self.app.primaryScreen().size()
-        best_ar = 20/10
-        self.mainwin.resize(int(screen_size.height()*best_ar*0.6), int(screen_size.height()*0.6))
-        self.mainwin.move(0, 0)
-        self.mainwin.show()
+        card = self.win.add_card(Card("Display"))
+        self.scale_seg = Segmented([("db", "dB"), ("linear", "Linear")], "linear" if self.linear else "db")
+        self.scale_seg.changed.connect(self._scale_changed)
+        card.add_row("Scale", self.scale_seg, "dB is 20 log10 of the amplitude |I + jQ|")
+        self.range_edit = RangeEdit("m", 2, 0.1)
+        self.range_edit.changed.connect(self._range_changed)
+        card.add_row("Range", self.range_edit)
+        self.power_edit = RangeEdit("dB", 1, 5.0)
+        self.power_edit.changed.connect(self._power_changed)
+        card.add_row("Power", self.power_edit)
+        self.power_label = card.last_label
+        sw_row, self.auto_sw = switch_row("Fit power axis to the data", self.auto_y,
+                                          "Fits the power axis to the lines in the shown range, on every frame")
+        self.auto_sw.toggled.connect(self._auto_changed)
+        card.add_widget(sw_row)
+        sw_row, self.hold_sw = switch_row("Max hold", self.max_hold,
+                                          "Dashed lines: the highest value of every range bin in the history time")
+        self.hold_sw.toggled.connect(self._hold_changed)
+        card.add_widget(sw_row)
+        card.add_buttons(("Reset view", self.reset_view))
 
-        self.mainwin.centralWidget().setFocus()
+        hist = self.win.add_card(Card("History"))
+        sw_row, self.hist_sw = switch_row("Show range over time", self.show_history,
+                                          "Images of the amplitude over range and time below the plots")
+        self.hist_sw.toggled.connect(self._history_changed)
+        hist.add_widget(sw_row)
+        self.hist_time = QDoubleSpinBox()
+        self.hist_time.setRange(0.5, 30.0)
+        self.hist_time.setDecimals(1)
+        self.hist_time.setSingleStep(0.5)
+        self.hist_time.setSuffix(" s")
+        self.hist_time.setValue(self.history_s)
+        self.hist_time.setKeyboardTracking(False)
+        self.hist_time.valueChanged.connect(self._history_time_changed)
+        hist.add_row("History time", self.hist_time, "The time of the range-time images and of the max hold")
+        self.rx_seg = Segmented([("0", "Rx 0"), ("1", "Rx 1")], str(self.history_rx))
+        self.rx_seg.changed.connect(self._history_rx_changed)
+        hist.add_row("Image of", self.rx_seg)
+        hist.add_row("Colors", self.colormap_box(lambda name: self.colorbar.set_colormap(name)))
+        self.colorbar = ColorBar(self.cmap, *self.db_lims, horizontal=True, background=th.SURFACE_2)
+        self.colorbar.setToolTip("Drag the ends to change the color range of the images")
+        hist.add_widget(self.colorbar)
 
-        if self._key_filter is None:
-            self._key_filter = KeyPressFilter(self.keyPressEvent)
-            self.app.installEventFilter(self._key_filter)
-    
-    def lin_db_checkbox_changed(self):
-        self.plot_linear_scale = self.mainwin.linearScaleCheckbox.isChecked()
+        radar = self.win.add_card(Card("Radar"))
+        self.radar_table = InfoTable()
+        radar.add_widget(self.radar_table)
 
-        # might seem like spaghetti, but it actually works,
-        # in draw_data_frame it will set self.per_plot_data_reg[txrx] = frame,
-        # txrx is this txrx and frame is this frame, so no change
-        for chiptx, data in self.per_plot_data_reg.items():
-            self.draw_data_frame(data)
+    def help_plot_section(self):
+        return [("Wheel", "Zoom, all plots together"), ("Drag", "Move the plots"),
+                ("Click", "Pin a marker on a range bin"), ("A  D", "Move the pinned marker"),
+                ("Right click", "Remove the marker")]
 
-        if self.plot_linear_scale:
-            for plot in self.plot_dict.values():
-                plot.set_yaxis_label_unit(self.yaxis_name, self.yaxis_name_lin_unit)
+    # ------------------------------------------------------------------ params
 
+    def on_params(self, params: BasebandParams):
+        self.win.setWindowTitle(f"{params.ModuleType} Baseband Raw")
+        self.set_subtitle(params.ModuleType)
+        if params.PlotLinearScale:
+            self.linear = True
+            self.scale_seg.set_current("linear")
+        self.db_lims = lim_vec(params.YLimVec, self.db_lims)
+        self.colorbar.set_levels(*self.db_lims)
+        self.radar_table.set_rows([*radar_source_rows(params),
+                                   ("DC removal", "On" if params.DCRemoval else "Off")])
+
+    def waiting_hint(self) -> str:
+        return "The first radar frame comes right after the radar starts"
+
+    # ------------------------------------------------------------------ buffer
+
+    def store_frame(self, data: BasebandDataFrame) -> bool:
+        # the node sends no amplitudes for IF data
+        if not data.power_data_dict:
+            return False
+        key = (int(data.trx_vec[0]), int(data.trx_vec[1]))
+        # the frame number of this frame is the received count before it
+        self.tx_frame_nums.setdefault(key, []).append(self.received)
+        return super().store_frame(data)
+
+    def frame_bytes(self, frame) -> int:
+        return sum(arr.nbytes for arr in frame.power_data_dict.values()) + 2_000
+
+    def on_trimmed(self, num: int):
+        first = self.removed + num
+        for nums in self.tx_frame_nums.values():
+            del nums[:bisect.bisect_left(nums, first)]
+
+    # ----------------------------------------------------------------- drawing
+
+    def _init_axes(self, frame: BasebandDataFrame):
+        num_bins = next(iter(frame.power_data_dict.values())).shape[-1]
+        p = self.params
+        self.range_vals = range_bins(num_bins, p.RangeOffset, p.BinLength)
+        self.range_edit.set_defaults(*range_lims(p.XLimVec, self.range_vals, p.default_start_range))
+        self._set_power_edit()
+
+    def _tile_title(self, key) -> str:
+        chip, tx = key
+        name = "TX off" if tx == ALL_TX_OFF else f"TX {tx}"
+        return f"Chip {chip} · {name}" if chip else name
+
+    def _make_tiles(self, key):
+        tile = LinePlot(self._tile_title(key), "Range", "m", "Power", "dB", x_fmt="{:.3f}", index_name="bin")
+        tile.set_x_range(*self.range_edit.values())
+        tile.set_y_range(*self.power_edit.values())
+        first = next(iter(self.tiles.values()), None)
+        if first is not None:
+            tile.plot.setXLink(first.plot)
+            tile.plot.setYLink(first.plot)
         else:
-            for plot in self.plot_dict.values():
-                plot.set_yaxis_label_unit(self.yaxis_name, self.yaxis_name_unit)
-    
-    def frame_edited(self):
-        if not self.initialized:
-            return
-        
-        self.mainwin.currFrameLEdit
-        
-        curr_frame = int(self.mainwin.currFrameLEdit.text()) - 1
-        if 0 <= curr_frame < len(self.bbif_plot_data_buffer):
-            self.paused = True
-            self.curr_data_frame_inx = curr_frame
-            self.draw_data_frame(self.bbif_plot_data_buffer[self.curr_data_frame_inx])
-        else:
-            self.mainwin.currFrameLEdit.setText(f"{int(self.curr_data_frame_inx + 1)}")
+            tile.plot.sigXRangeChanged.connect(lambda _vb, r: self.range_edit.set_values(*r))
+            tile.plot.sigYRangeChanged.connect(lambda _vb, r: self.power_edit.set_values(*r))
+        self._label_axes(tile)
+        self.tiles[key] = tile
 
-    def set_label_time(self):
-        if self.first_timestamp is None or not self.initialized:
-            return
+        hist = HeatmapTile(f"{self._tile_title(key)} over time", "Range", "m", "Time", "s", x_fmt="{:.3f}")
+        hist.plot.setXLink(tile.plot)
+        hist.plot.getViewBox().setMouseEnabled(x=True, y=False)
+        self.history_tiles[key] = hist
+        self.colorbar.set_images([t.image for t in self.history_tiles.values()])
+        self.colorbar.set_colormap(self.cmap)
 
-        curr_frame_ts = self.bbif_plot_data_buffer[self.curr_data_frame_inx].timestamp
-        curr_frame_seq = self.bbif_plot_data_buffer[self.curr_data_frame_inx].seq_num
-        timetxt = time.strftime('%Y.%m.%d %H:%M:%S', time.localtime(curr_frame_ts/1000))
-        rel_time_txt = (curr_frame_ts - self.first_timestamp)/1000
-        self.mainwin.seqNumTimeLabel.setText(
-            f"{timetxt}\nSince Start: {rel_time_txt:.1f}s\nSequence number: {curr_frame_seq}"
-            f"\nNum frames received: {self.frame_received_counter}"
-            f"\nNum frames dropped: {self.frame_dropped_counter}"
-            )
+        keys = sorted(self.tiles)
+        self.profile_grid.set_tiles([self.tiles[k] for k in keys], len(keys))
+        self.history_grid.set_tiles([self.history_tiles[k] for k in keys], len(keys))
 
-    def reset_limits(self):
-        if not self.initialized:
-            return
+    def _label_axes(self, tile: LinePlot):
+        label, unit = ("Amplitude", None) if self.linear else ("Power", "dB")
+        tile.plot.setLabel("left", f"{label} ({unit})" if unit else label, color=th.MUTED)
+        tile.y_unit = "" if self.linear else "dB"
+        tile.y_fmt = "{:.4g}" if self.linear else "{:.1f}"
 
-        for plot in self.plot_dict.values():
-            plot.change_xlims(self.xaxis_lims[0], self.xaxis_lims[1])
-            plot.change_ylims(self.yaxis_lims[0], self.yaxis_lims[1])
+    def draw(self, inx: int, ts: int):
+        frame: BasebandDataFrame = self.frames[inx]
+        if self.range_vals is None:
+            self._init_axes(frame)
+        if self._dirty:
+            self.shown.clear()
+            self._dirty = False
 
-        self.init_lims_lineedit()
-    
-    def set_label_info(self):
-        
-        # get shit and put into label
-        fps = self.first_setup_dict["fps"]
-        is_dcremoval = self.first_setup_dict.get("enable_dc_removal", False)
+        # when frames are skipped, the plots of the other TXs show their newest frame at or
+        # before this one, found with a bisect instead of a search through the buffer
+        this_key = (int(frame.trx_vec[0]), int(frame.trx_vec[1]))
+        frame_num = inx + self.removed
+        to_draw = {this_key: frame}
+        for key, nums in self.tx_frame_nums.items():
+            if key != this_key:
+                j = bisect.bisect_right(nums, frame_num) - 1
+                if j >= 0:
+                    to_draw[key] = self.frames[nums[j] - self.removed]
 
-        self.mainwin.infoParamLabel.setText(
-            f"FPS: {fps}"
-            f"\nDC Removal: {'Enabled' if is_dcremoval else 'Disabled'}"
-            )
+        drawn = False
+        for key, f in to_draw.items():
+            if self.shown.get(key) is f:
+                continue
+            if key not in self.tiles:
+                self._make_tiles(key)
+            self._draw_tile(key, f)
+            self.shown[key] = f
+            drawn = True
 
-        is_live = self.first_setup_dict["is_live"]
+        # the plots share the power axis, so it fits the lines of all of them
+        if self.auto_y and drawn and self.tiles:
+            extents = [tile.y_extent() for tile in self.tiles.values()]
+            lo, hi = min(e[0] for e in extents), max(e[1] for e in extents)
+            next(iter(self.tiles.values())).auto_y((lo, hi))
 
-        liveplay_color = "#82f17e" if is_live else "#369ee4"
-        liveplay_text = "Live" if is_live else "Playback"
-
-        self.mainwin.liveOrPlaybackLabel.setStyleSheet(f"""
-        QLabel {{
-            color: {liveplay_color};
-            font-size: 14pt;
-        }}
-        """)
-        self.mainwin.liveOrPlaybackLabel.setText(liveplay_text)
-            
-    def set_label_curr_frame(self):
-        self.mainwin.currFrameLEdit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-        self.mainwin.totalNumFramesBuffLabel.setText(f"/ {self.curr_label_frame_max}")
-
-    def init_lims_lineedit(self):
-        self.mainwin.rangeMinLEdit.setText(f"{self.xaxis_lims[0]:.2f}")
-        self.mainwin.rangeMaxLEdit.setText(f"{self.xaxis_lims[1]:.2f}")
-        self.mainwin.powerMinLEdit.setText(f"{self.yaxis_lims[0]:.2f}")
-        self.mainwin.powerMaxLEdit.setText(f"{self.yaxis_lims[1]:.2f}")
-
-    def limits_edited(self):
-        if not self.initialized:
-            return
-
-        xmin = float(self.mainwin.rangeMinLEdit.text())
-        xmax = float(self.mainwin.rangeMaxLEdit.text())
-        ymin = float(self.mainwin.powerMinLEdit.text())
-        ymax = float(self.mainwin.powerMaxLEdit.text())
-
-        # ensure the new limits are valid
-        if xmin < xmax and ymin < ymax:
-            for plot in self.plot_dict.values():
-                plot.change_xlims(xmin, xmax)
-                plot.change_ylims(ymin, ymax)
-        else:
-            # reset line edits
-            self.mainwin.rangeMinLEdit.setText(f"{self.xaxis_lims[0]:.2f}")
-            self.mainwin.rangeMaxLEdit.setText(f"{self.xaxis_lims[1]:.2f}")
-            self.mainwin.powerMinLEdit.setText(f"{self.yaxis_lims[0]:.2f}")
-            self.mainwin.powerMaxLEdit.setText(f"{self.yaxis_lims[1]:.2f}")
-
-    def keyPressEvent(self, event: pg.QtGui.QKeyEvent):
-        if event.key() == QtCore.Qt.Key_Space:
-            self.toggle_pause()
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Left:
-            self.move_frame(-1)
-            return True
-
-        elif event.key() == QtCore.Qt.Key_Right:
-            self.move_frame(1)
-            return True
-
-        return False
-
-    def move_frame(self, direction: int):
-        if not self.initialized or len(self.bbif_plot_data_buffer) <= 1:
-            return
-        self.paused = True
-
-        self.curr_data_frame_inx += direction
-        if self.curr_data_frame_inx < 0:
-            self.curr_data_frame_inx = 0
-        elif self.curr_data_frame_inx >= len(self.bbif_plot_data_buffer):
-            self.curr_data_frame_inx = len(self.bbif_plot_data_buffer) - 1
-
-        self.draw_data_frame(self.bbif_plot_data_buffer[self.curr_data_frame_inx])
-        self.mainwin.currFrameLEdit.setText(f"{int(self.curr_data_frame_inx + 1)}")
-
-    def toggle_pause(self):
-        if not self.initialized:
-            return
-        self.paused = not self.paused
-
-        if not self.paused:
-            self.update()
-
-    def start_event_loop(self):
-        self.app.exec_()
-
-    def exit(self):
-        if self.shm_on_exit is not None:
-            self.shm_on_exit()
-        pg.exit()
-    
-    def plot_or_make_new(self, txrx_key: tuple[int, int, int]):
-        # txrx: (chipnum, txactive, rxactive)
-
-        chip, tx, rx = txrx_key
-        if tx == ALL_TX_OFF:
-            # handle AllTxOff
-            pass
-
-        if (chip, tx) in self.plot_dict:
-            return self.plot_dict[(chip, tx)]
-
-        new_plot = XY2DPlotWidget(
-            x_axis_name=self.xaxis_name,
-            y_axis_name=self.yaxis_name,
-            xaxis_unit=self.xaxis_name_unit,
-            y_axis_unit=self.yaxis_name_unit,
-            plot_label=self.get_title_string(txrx_key),
-            xrange=self.xaxis_lims,
-            yrange=self.yaxis_lims,
-            xmark_prefix="Rangebin ",
-            ymark_prefix=None,
-            plot_mark_prefix="Rx"
-        )
-
-        self.plot_dict[(chip, tx)] = new_plot
-
-        self.mainwin.plotGridLayout.addWidget(new_plot, chip, tx)
-        new_plot.initialize_plot()
-
-        return new_plot
-
-    def receive_data(self, data: dict | BasebandDataFrame):
-        # (chipnum, txactive, rxactive) -> data
-
-        # setup
-        if self.first_setup_dict is None:
-            if isinstance(data, dict):
-                # treat it as setup data
-                self.first_setup_dict = data
-                self.set_label_info()
-                if "num_saved_frames" in data:
-                    self.num_saved_frames = data["num_saved_frames"]
-                    if self.num_saved_frames < 0:
-                        self.num_saved_frames = 100_000
-                    elif self.num_saved_frames < 1:
-                        self.num_saved_frames = 1
-                
-                if "fps" in data:
-                    self.skip_n_counter = int(data["fps"] / 50)
-
-                return
-        
-        if self.first_timestamp is None:
-            self.first_timestamp = data.timestamp
-
-        self.bbif_plot_data_buffer.append(data)
-        self.frame_received_counter += 1
-
-        # logic for skipping frames to draw, to keep up with live data
-        # make sure to draw all TX and then skip some frames
-
-        lasttx = data.trx_vec[1] # if this is a new tx, add it to the list of all to draw
-        if lasttx not in self.skip_all_to_draw:
-            self.skip_all_to_draw.append(lasttx)
-        
-        if len(self.skip_all_to_draw) == len(self.skip_curr_drawn) and self.skip_n_frames > 0:
-            if self.skip_n_counter >= self.skip_n_frames:
-                self.skip_n_counter = 0
-                self.skip_curr_drawn.clear()
+    def _draw_tile(self, key, frame: BasebandDataFrame):
+        tile = self.tiles[key]
+        for (chip, tx, rx), amp in sorted(frame.power_data_dict.items()):
+            if self.linear:
+                y = amp
             else:
-                self.skip_n_counter += 1
-                return
+                y = frame.db_data_dict.get((chip, tx, rx))
+                if y is None:
+                    y = _db(amp)
+                    frame.db_data_dict[(chip, tx, rx)] = y
+            skey = ("rx", rx)
+            if not tile.has_series(skey):
+                tile.add_series(skey, f"Rx {rx}", th.SERIES[rx % len(th.SERIES)], width=2, z=2)
+            tile.set_data(skey, self.range_vals, y)
 
-        if lasttx not in self.skip_curr_drawn:
-            self.skip_curr_drawn.append(lasttx)
+        if self.max_hold or self.show_history:
+            self._draw_window(key, frame)
+        tile.refresh_readout()
 
-        if not self.paused:
-            self.curr_data_frame_inx = len(self.bbif_plot_data_buffer) - 1
-            if self.curr_bbif_data is self.bbif_plot_data_buffer[self.curr_data_frame_inx]:
-                return
-            self.draw_data_frame(self.bbif_plot_data_buffer[self.curr_data_frame_inx])
+    def _window(self, key, frame: BasebandDataFrame, rxs: list[int]) -> tuple[list[int], dict, dict]:
+        """The frame numbers of key in the history time up to frame, oldest first, and the
+        amplitudes of each rx in them as one array, and the same in dB. The rows of the last window
+        that are still in this one are reused, so a new frame only adds its own rows."""
+        nums = self.tx_frame_nums[key]
+        ts = frame.timestamp
+        removed = self.removed
+        stamps = self.timestamps
+        hi = bisect.bisect_right(nums, ts, key=lambda n: stamps[n - removed])
+        lo = bisect.bisect_left(nums, ts - int(self.history_s * 1000), key=lambda n: stamps[n - removed])
+        sel = nums[lo:hi]
+        if not sel:
+            return sel, {}, {}
 
-        if not self.initialized:
-            self.initialize_axes()
+        # sel and the cached numbers are runs of the same ascending list, so equal ends mean
+        # that the cached run from start on is the beginning of sel
+        keep, start = 0, 0
+        cached = self._win_cache.get(key)
+        if cached is not None and cached[0] and sorted(cached[1]) == rxs:
+            c_nums = cached[0]
+            start = bisect.bisect_left(c_nums, sel[0])
+            tail = len(c_nums) - start
+            if 0 < tail <= len(sel) and c_nums[start] == sel[0] and c_nums[-1] == sel[tail - 1]:
+                keep = tail
 
-    def update(self):
-        if not len(self.bbif_plot_data_buffer):
+        num_bins = self.range_vals.size
+        new_frames = [self.frames[n - removed] for n in sel[keep:]]
+        stacks, db_stacks = {}, {}
+        for rx in rxs:
+            rows = [f.power_data_dict.get((key[0], key[1], rx)) for f in new_frames]
+            # a frame without this rx, or with other range bins, gives a row of zeros
+            rows = [r if r is not None and r.shape[-1] == num_bins else np.zeros(num_bins, np.float32)
+                    for r in rows]
+            new = np.stack(rows) if rows else np.zeros((0, num_bins), np.float32)
+            stacks[rx] = np.concatenate((cached[1][rx][start:], new)) if keep else new
+            db_stacks[rx] = np.concatenate((cached[2][rx][start:], _db(new))) if keep else _db(new)
+        self._win_cache[key] = (sel, stacks, db_stacks)
+        return sel, stacks, db_stacks
+
+    def _draw_window(self, key, frame: BasebandDataFrame):
+        tile = self.tiles[key]
+        rxs = sorted(rx for (_c, _t, rx) in frame.power_data_dict)
+        sel, stacks, db_stacks = self._window(key, frame, rxs)
+        if not sel:
             return
-        
-        fps = self.first_setup_dict.get("fps", 20)
 
-        # Limit the buffer size to avoid memory issues
-        if len(self.bbif_plot_data_buffer) > self.num_saved_frames + fps*5:
-            oldlen = len(self.bbif_plot_data_buffer)
-            self.bbif_plot_data_buffer = self.bbif_plot_data_buffer[-self.num_saved_frames:]
-            num_removed = oldlen - len(self.bbif_plot_data_buffer)
-            self.frame_dropped_counter += num_removed
-            self.curr_data_frame_inx = np.clip(self.curr_data_frame_inx - num_removed, 0, len(self.bbif_plot_data_buffer)-1)
-            self.set_label_curr_frame()
-        
-        if self.curr_label_frame_max != len(self.bbif_plot_data_buffer):
-            self.curr_label_frame_max = len(self.bbif_plot_data_buffer)
-            self.set_label_curr_frame()
+        for rx in rxs:
+            hkey = ("hold", rx)
+            if self.max_hold and rx in stacks:
+                peak = stacks[rx].max(axis=0)
+                if not tile.has_series(hkey):
+                    # 1 pixel wide: a wider dashed line that follows noisy data is slow to paint
+                    tile.add_series(hkey, f"Rx {rx} max", th.SERIES[rx % len(th.SERIES)], width=1,
+                                    style=Qt.DashLine, z=1)
+                tile.set_data(hkey, self.range_vals, peak if self.linear else _db(peak))
+            elif tile.has_series(hkey):
+                tile.remove_series(hkey)
 
-    def initialize_axes(self):
+        if self.show_history:
+            rx = self.history_rx if self.history_rx in stacks else next(iter(stacks), None)
+            if rx is None:
+                return
+            img = db_stacks[rx]
+            if len(img) > MAX_HISTORY_ROWS:
+                img = img[::-(-len(img) // MAX_HISTORY_ROWS)][-MAX_HISTORY_ROWS:]
+            hist = self.history_tiles[key]
+            span = (frame.timestamp - self.timestamps[sel[0] - self.removed]) / 1000
+            hist.set_axes(self.range_vals, np.linspace(-span, 0.0, len(img)) if len(img) > 1 else np.zeros(1))
+            hist.set_image(img)
+            hist.set_title(f"{self._tile_title(key)} · Rx {rx} over time")
+            hist.set_view(y_range=(-self.history_s, 0.0))
 
-        if not len(self.bbif_plot_data_buffer) or self.first_setup_dict is None:
+    # --------------------------------------------------------------- settings
+
+    def _set_power_edit(self):
+        """The power limits of the scale, the linear ones start at 1.2 times the newest peak."""
+        self.power_label.setText("Amplitude" if self.linear else "Power")
+        self.power_edit.unit_label.setText("" if self.linear else "dB")
+        self.power_edit.set_decimals(4 if self.linear else 1)
+        if self.linear:
+            if self.lin_lims is None:
+                peak = 1.0
+                if self.frames:
+                    peak = max(float(a.max()) for a in self.frames[-1].power_data_dict.values())
+                self.lin_lims = (0.0, peak * 1.2 or 1.0)
+            self.power_edit.set_defaults(*self.lin_lims)
+        else:
+            self.power_edit.set_defaults(*self.db_lims)
+        for tile in self.tiles.values():
+            tile.set_y_range(*self.power_edit.values())
+
+    def _scale_changed(self, key: str):
+        self.linear = key == "linear"
+        self.set_pref("linear", self.linear)
+        for tile in self.tiles.values():
+            self._label_axes(tile)
+        if self.range_vals is not None:
+            self._set_power_edit()
+        self.redraw()
+
+    def _range_changed(self, lo: float, hi: float):
+        for tile in self.tiles.values():
+            tile.set_x_range(lo, hi)
+
+    def _power_changed(self, lo: float, hi: float):
+        # limits typed by the user end the fitting, a reset does not
+        if self.auto_y and not self._resetting:
+            self.auto_sw.setChecked(False)
+        for tile in self.tiles.values():
+            tile.set_y_range(lo, hi)
+
+    def _auto_changed(self, on: bool):
+        self.auto_y = on
+        self.set_pref("auto_y", on)
+        if not on:
+            for tile in self.tiles.values():
+                tile.set_y_range(*self.power_edit.values())
+        self.redraw()
+
+    def _hold_changed(self, on: bool):
+        self.max_hold = on
+        self.set_pref("max_hold", on)
+        if not on:
+            for tile in self.tiles.values():
+                for key in [k for k in tile.order if k[0] == "hold"]:
+                    tile.remove_series(key)
+        self.redraw()
+
+    def _history_changed(self, on: bool):
+        self.show_history = on
+        self.set_pref("history", on)
+        self.history_grid.setVisible(on)
+        self.redraw()
+
+    def _history_time_changed(self, value: float):
+        self.history_s = float(value)
+        self.set_pref("history_s", self.history_s)
+        self.redraw()
+
+    def _history_rx_changed(self, key: str):
+        self.history_rx = int(key)
+        self.set_pref("history_rx", self.history_rx)
+        self.redraw()
+
+    def reset_view(self):
+        if self.range_vals is None:
             return
-        
-        first_data = self.bbif_plot_data_buffer[0].power_data_dict
-
-        first_rx_data = first_data.values().__iter__().__next__()
-
-        num_rangebins = first_rx_data.shape[-1]
-        bin_length = self.first_setup_dict["bin_length"]
-
-        self.x_axis_vals = np.linspace(0, bin_length*num_rangebins, num_rangebins) \
-            + self.first_setup_dict["range_offset"]
-        
-        self.xaxis_lims = np.array([self.x_axis_vals[0], self.x_axis_vals[-1]])
-        if "x_lim_vec" in self.first_setup_dict:
-            xlim = self.first_setup_dict["x_lim_vec"]
-            if xlim.size == 2:
-                self.xaxis_lims = xlim
-        
-        if "default_start_range" in self.first_setup_dict:
-            dsr = self.first_setup_dict["default_start_range"]
-            if self.xaxis_lims[0] < dsr < self.xaxis_lims[1]:
-                self.xaxis_lims[0] = dsr
-        
-        self.yaxis_lims = np.array([-100, 20])
-        if "y_lim_vec" in self.first_setup_dict:
-            ylim = self.first_setup_dict["y_lim_vec"]
-            if ylim.size == 2:
-                self.yaxis_lims = ylim
-        
-        if self.first_setup_dict["plot_linear_scale"]:
-            self.yaxis_name = "Power (linear)"
-            self.plot_linear_scale = True
-        
-        # maybe we later want rangebins on x axis instead of range in meters
-        self.xaxis_name = "Range"
-
-        self.initialized = True
-
-        self.init_lims_lineedit()
-
-    def draw_data_frame(self, frame: BasebandDataFrame):
-        if not self.initialized:
-            self.initialize_axes()
-
-        self.curr_bbif_data = frame
-        for txrx, data in frame.power_data_dict.items():
-            # this txrx is the key, so not the real trx vec
-            # rx here is an index, goes 0, 1
-
-            if not self.plot_linear_scale:
-                if txrx in frame.db_data_dict:
-                    data = frame.db_data_dict[txrx]
-                else:
-                    data = 20 * np.log10(data + 1e-16)  # avoid log(0)
-                    frame.db_data_dict[txrx] = data
-
-            plot = self.plot_or_make_new(txrx)
-            # rx is the key, in this class we handle the tx
-            self.per_plot_data_reg[txrx[:2]] = frame
-            plot.plot_or_update_data(
-                identifier=txrx[2],
-                x_data=self.x_axis_vals,
-                y_data=data,
-                line_color=self.rx_plot_colors[txrx[2]],
-                legend_label=f"RX{txrx[2]}"
-            )
-
-        self.set_label_curr_frame()
-        self.set_label_time()
-
-    def get_title_string(self, trx_vec: tuple[int, int, int]) -> str:
-        # not handling chip number here, just tx and rx, maybe later
-        if trx_vec[1] == ALL_TX_OFF:
-            # Check for AllTxOff
-            return f"TxOFF"
-
-        return f"TX{trx_vec[1]}"
+        self._resetting = True
+        try:
+            self.range_edit.reset()
+            if self.linear:
+                self.lin_lims = None
+                self._set_power_edit()
+            self.power_edit.reset()
+        finally:
+            self._resetting = False
+        self.colorbar.set_levels(*self.db_lims)

@@ -1,15 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import numpy as np
 
 import PySignalFlow as psf
 
-from Utils.semantics import *
+from NoveldaUtils.misc import get_radar_statechanges_from_buff
+from NoveldaUtils.semantics import *
 
 class RadarDirectParamNode:
     def __init__(self, *_):
 
         self.sent_parameters = False
+        self.range_offset = None
+        self.bin_length = None
+        self.range_decimation = -1
 
     def set_parameters(self, context, params, sections):
         for section in sections:
@@ -32,33 +39,49 @@ class RadarDirectParamNode:
 
     def process(self, sf):
 
-        timestamp = sf[0].timestamp
-        sequence_number = sf[0].sequence_number
+        if self.range_offset is None or self.bin_length is None:
+            bin_length, range_offset, num_bins = get_radar_statechanges_from_buff(sf)
+            if bin_length is not None and range_offset is not None:
+                self.range_offset = range_offset
+                self.bin_length = bin_length
+        
+        # only the last radar frame is output, so search from the end and
+        # copy the data of that frame only
+        for i in range(len(sf) - 1, -1, -1):
+            frame = sf[i]
+            if SIGNAL_SEMANTIC_RADAR_X7 not in frame:
+                continue
 
-        data_arrsem = None
+            timestamp = frame.timestamp
+            sequence_number = frame.sequence_number
 
-        if ARRAY_SEMANTIC_BBIQ_FLOAT32 in sf[0][SIGNAL_SEMANTIC_RADAR_X7]:
-            data_arrsem = ARRAY_SEMANTIC_BBIQ_FLOAT32
-        elif ARRAY_SEMANTIC_RF_FLOAT32 in sf[0][SIGNAL_SEMANTIC_RADAR_X7]:
-            data_arrsem = ARRAY_SEMANTIC_RF_FLOAT32
+            x7_signal = frame[SIGNAL_SEMANTIC_RADAR_X7]
 
-        out = {
-            "timestamp": timestamp,
-            "sequence_number": sequence_number,
-            "state_changes": [],
-            "signals": {
-                SIGSEM_RADAR_PARAMETERS: {
-                    ARRSEM_BIN_LENGTH: np.array([self.bin_length], dtype=np.float32),
-                    ARRSEM_RANGE_OFFSET: np.array([self.range_offset], dtype=np.float32),
-                    ARRSEM_RANGE_DECIMATION: np.array([self.range_decimation], dtype=np.int32),
-                },
-                SIGNAL_SEMANTIC_RADAR_X7: {
-                    data_arrsem: np.array(sf[0][SIGNAL_SEMANTIC_RADAR_X7][data_arrsem]),
-                    ARRAY_SEMANTIC_RADAR_TRXMASK: np.array(sf[0][SIGNAL_SEMANTIC_RADAR_X7][ARRAY_SEMANTIC_RADAR_TRXMASK]),
+            data_arrsem = None
+
+            if ARRAY_SEMANTIC_BBIQ_FLOAT32 in x7_signal:
+                data_arrsem = ARRAY_SEMANTIC_BBIQ_FLOAT32
+            elif ARRAY_SEMANTIC_RF_FLOAT32 in x7_signal:
+                data_arrsem = ARRAY_SEMANTIC_RF_FLOAT32
+
+            out = {
+                "timestamp": timestamp,
+                "sequence_number": sequence_number,
+                "state_changes": [],
+                "signals": {
+                    SIGSEM_RADAR_PARAMETERS: {
+                        ARRSEM_BIN_LENGTH: np.array([self.bin_length], dtype=np.float32),
+                        ARRSEM_RANGE_OFFSET: np.array([self.range_offset], dtype=np.float32),
+                        ARRSEM_RANGE_DECIMATION: np.array([self.range_decimation], dtype=np.int32),
+                    },
+                    SIGNAL_SEMANTIC_RADAR_X7: {
+                        data_arrsem: np.array(x7_signal[data_arrsem]),
+                        ARRAY_SEMANTIC_RADAR_TRXMASK: np.array(x7_signal[ARRAY_SEMANTIC_RADAR_TRXMASK]),
+                    }
                 }
             }
-        }
 
-        self.sent_parameters = True
+            self.sent_parameters = True
+            break
 
         return out, psf.ProcessResult.Continue

@@ -1,2 +1,4 @@
-*.sfl filter=lfs diff=lfs merge=lfs -text
-*.png filter=lfs diff=lfs merge=lfs -text
+*.sfl binary
+*.png binary
+*.jpg binary
+*.gif binary

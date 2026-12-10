@@ -1,0 +1,65 @@
+# The X7 demos as an editable Python package. Install it once in the Python environment of
+# the demos, from the repo folder:
+#
+#     pip install -e .
+#
+# This installs the packages the demos need, puts Nodes/Python/Novelda, Demos/Launcher,
+# Demos/PyX7ConfigGUI and the folders of the callback demos on the Python path of the environment,
+# so no PYTHONPATH is needed and a script in any folder can import a callback demo, for example
+# "from ulpp_demo import ULPPCallback". It also adds three commands: x7-demos starts the demo
+# launcher, x7-run runs a demo with a preset, and x7-config starts the X7 Configurator, which
+# calculates the radar settings of a preset. The code stays in the repo, so changes and a git pull
+# take effect without a new install. The SignalFlow SDK is not part of the package, its folder is
+# set in local_settings.json (see https://dev.novelda.com/X7).
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "novelda-x7-demos"
+version = "1.0.0"
+description = "Novelda X7 radar demos"
+requires-python = ">=3.12,<3.16"
+# PySide6-Essentials and PySide6-Addons instead of PySide6, which also installs Qt WebEngine and
+# Qt PDF (135 MB on Windows) that the demos don't use. PyOpenGL-accelerate has no wheels for
+# Python 3.15, and PyOpenGL works without it.
+dependencies = [
+    "numpy==2.5.3",
+    "PyOpenGL==3.1.9",
+    "PyOpenGL-accelerate==3.1.10; python_version < '3.15'",
+    "pyqtgraph==0.13.7",
+    "PySide6-Essentials==6.12.1",
+    "PySide6-Addons==6.12.1",
+    "shiboken6==6.12.1",
+    "scipy==1.18.1",
+    "psutil==7.0.0",
+    "opencv-python-headless==4.14.0.94",
+]
+
+[project.scripts]
+x7-run = "x7_run:main"
+
+[project.gui-scripts]
+x7-demos = "launcher:main"
+x7-config = "x7config_window:main"
+
+[tool.hatch.build]
+# the folders an editable install puts on the Python path. "dev mode" is what Hatchling calls an
+# editable install, it has nothing to do with the dev_mode of the demos (developer flows instead of
+# .sfl files). A change here needs "pip install -e ." again.
+dev-mode-dirs = [
+    "Nodes/Python/Novelda",
+    "Demos/Launcher",
+    "Demos/PyX7ConfigGUI",
+    # the callback demos, so their modules (x7radardirect_demo, ulpp_demo, ...) import from anywhere
+    "Demos/RadarDirect/X7BasebandRaw",
+    "Demos/RadarDirect/X7RadarDirectBeamforming",
+    "Demos/RadarDirect/X7RangeDopplerBeamforming",
+    "Demos/ULPP/ULPP",
+    "Demos/ULPP/ULPPOnHost",
+]
+
+[tool.hatch.build.targets.wheel]
+# the demos only run from the repo (flows, presets, images), so a normal install has no files
+bypass-selection = true

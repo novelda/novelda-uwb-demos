@@ -1,3 +1,4 @@
-sharedmem_reg.txt
-.demos/
+local_settings.json
+UserPresets/
 __pycache__/
+.venv/
