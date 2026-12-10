@@ -878,7 +878,9 @@ def x7_connection_problems(settings: dict) -> list[str]:
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
         if not any((d / "ftd2xx.dll").is_file() for d in (lib_dir, system32)):
             problems.append("ftd2xx.dll of the FTDI D2XX driver was not found, so a live run can't "
-                            "open the X7. Install the FTDI driver.")
+                            "open the X7. Windows usually installs the driver from Windows Update when "
+                            "the X7 module is plugged in for the first time. If it doesn't, install the "
+                            "FTDI D2XX driver.")
     elif not any(lib_dir.glob("libft4222*")):
         problems.append(f"libft4222 is not in {lib_dir}, so a live run can't open the X7.")
     return problems
