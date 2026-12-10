@@ -1,9 +1,12 @@
-numpy==1.26.4
+# The same packages as the dependencies in pyproject.toml in the repo root. Installing the
+# repo with "pip install -e ." from the repo folder installs them too.
+numpy==2.5.3
 PyOpenGL==3.1.9
-PyOpenGL-accelerate==3.1.9
+PyOpenGL-accelerate==3.1.10; python_version < '3.15'
 pyqtgraph==0.13.7
-PySide6==6.9.2
-qimage2ndarray==1.10.0
-shiboken6==6.9.2
-scipy==1.15.3
-
+PySide6-Essentials==6.12.1
+PySide6-Addons==6.12.1
+shiboken6==6.12.1
+scipy==1.18.1
+psutil==7.0.0
+opencv-python-headless==4.14.0.94

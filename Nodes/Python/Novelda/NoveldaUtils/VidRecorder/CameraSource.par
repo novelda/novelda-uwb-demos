@@ -1,0 +1,14 @@
+[cameraSource]
+DeviceID = 0;
+CaptureBackendAPI = "";            # "" is CAP_DSHOW on Windows, CAP_V4L2 on Linux, CAP_AVFOUNDATION on macOS. Also CAP_ANY, CAP_MSMF
+FrameRate = 0.0;                   # float, 0.0 saves every camera frame, a lower rate than the camera saves fewer frames
+VideoFrameWidth = 0;               # resolution asked from the camera, 0 is the camera default. Frames are not resized
+VideoFrameHeight = 0;
+VideoCodec = "mp4v";               # fourcc, exactly 4 characters
+CameraDelay_ms = 0;                # int, delay of the camera image, subtracted from the frame times in the sync file
+ShowLiveVideo = true;              # the camera image while recording: in the plotter when the run has one, else in a window
+# set by NoveldaUtils/VidRecorder/video_recorder.py
+SaveVideo = true;
+VideoFileName = "";
+SyncFileName = "";
+LiveViewName = "";                 # shared memory region the plotter shows the camera image from, see live_view.py

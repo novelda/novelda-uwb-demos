@@ -1,0 +1,76 @@
+{
+    "Source" : "Live",
+    "BA22FirmwarePath" : "",
+
+    "DoRecording" : false,
+    "RecordingDirectory" : "",
+    "RecordingPrefix" : "ULPP_LightingControl_",
+
+    "public.Algorithm": {
+      "SecondsToWaitLeaveMode1" : "2.0",
+      "MaxNumDetections" : "1",
+      "SendOutputOnPresenceChangeOnly" : "false",
+      "ToggleX7GPIOSignal" : "true",
+      "EnableSignalFrameSending" : "true",
+      "PowerModeScheme" : "1u8",
+      "DebugOutput": "true",
+
+      "NumFastFramesOnSwitch" : "6",
+      "FastFPSOnSwitch" : "32.0"
+    },
+    
+    "public.Mode0": {
+      "DetectionZoneXYPoints" : "{0.0, 4.0}, {4.0, 4.0}, {4.0, -4.0}, {0.0, -4.0}",
+      "ThresholdLevelAdjustment_Linear" : "1.0",
+      "ConfidenceValues" : "{20, 80, 75, 25}",
+      "WeightCoherentIntegration" : "0.6",
+      "DCEstimationSmoothCoeff" : "0.2"
+    },
+
+    "public.Mode1": {
+      "DetectionZoneXYPoints" : "{0.0, 4.0}, {4.0, 4.0}, {4.0, -4.0}, {0.0, -4.0}",
+      "ThresholdLevelAdjustment_Linear" : "1.0",
+      "ConfidenceValues" : "{20, 90, 75, 25}",
+      "WeightCoherentIntegration" : "0.9",
+      "DCEstimationSmoothCoeff" : "0.85"
+    },
+
+    
+    "RadarSource.Mode0" : {
+      "FPS" : "16.0",
+      "PulsePeriod" : "6",
+      "MframesPerPulse" : "6",
+      "PulsesPerIteration" : "96",
+      "IterationsPerFrame" : "16",
+      "TxPower" : "3"
+    },
+
+    "RadarSource.Mode1" : {
+      "FPS" : "4.0",
+      "PulsePeriod" : "6",
+      "MframesPerPulse" : "6",
+      "PulsesPerIteration" : "486",
+      "IterationsPerFrame" : "16",
+      "TxPower" : "3"
+    },
+
+    "ULPPPlottingParameters": {
+      "ShowFOVLines": "true",
+      "InvertedTopView": "false",
+      "TopViewMaxRange_m" : "6",
+
+      "TimePlotsHistory" : "120",
+
+      "RangeLimVec_Mode0": "{}",
+      "PowerLimVec_Mode0": "{}",
+
+      "RangeLimVec_Mode1": "{}",
+      "PowerLimVec_Mode1": "{}",
+
+      "DefaultMiddlePlot": "Range",
+      "MaxBufferedFrames": "-1",
+
+      "AccumulationWeight": "0.0",
+      "AccumulationStartRange" : "1.0"
+    }
+}

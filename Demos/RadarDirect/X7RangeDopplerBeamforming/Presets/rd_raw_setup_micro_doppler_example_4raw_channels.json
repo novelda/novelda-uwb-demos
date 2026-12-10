@@ -1,14 +1,22 @@
 {
-    "IsLive" : true,
+    "Source" : "Live",
     "BA22FirmwarePath" : "",
-    "PlaybackFile" : "",
 
     "DoRecording" : false,
     "RecordingDirectory" : "",
-    "RecordingPrefix" : "rec_",
+    "RecordingPrefix" : "RD_beam_",
+
+    "RecordVideo" : {
+        "Enabled" : "false",
+        "ShowCameraSetup" : "true",
+        "DeviceID" : "0",
+        "FrameRate" : "0.0",
+        "VideoCodec" : "\"mp4v\"",
+        "ShowLiveVideo" : "true"
+    },
 
     "RadarSource" : {
-        "FPS" : "500.0",
+        "FPS" : "300.0",
         "PulsePeriod" : "8",
         "MframesPerPulse" : "7",
         "PulsesPerIteration" : "35",
@@ -24,8 +32,8 @@
 
     "RangeDoppler4D" : 
     {
-        "NumFramesInPD" : "250",
-        "FramesBetweenPD" : "25",
+        "NumFramesInPD" : "150",
+        "FramesBetweenPD" : "15",
         "FFTSize" : "512",
         "enableDCRemoval" :"true",
         "Convert2Pwr" : "true"

@@ -1,250 +1,122 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
-import sys
-import subprocess
-import time
-import os
-import tempfile
 import numpy as np
-from pathlib import Path
 
 import PySignalFlow as psf
 
-from Utils.sharedmem_handler import SharedMemSender
-from RangeDopplerPlotter.RangeDopplerPlotter_plotter import *
+from NoveldaUtils.misc import (count_max_rx_channels, get_radar_statechanges_from_buff, power_to_db,
+                               rd_maps_shm_block_size)
+from NoveldaUtils.node_params import as_bool, as_float, as_int, as_pair, as_text, read_params
+from NoveldaUtils.plotter_process import PlotterNode
+from NoveldaUtils.semantics import (ARRAY_SEMANTIC_RADAR_TRXMASK, ARRAY_SEMANTIC_RANGEDOPPLER_POWER_AGGREGATED_RAWCHANNELS,
+                                    SIGNAL_SEMANTIC_RANGEDOPPLER)
+from RangeDopplerPlotter.rangedoppler_data import RDRawPlotData, RDRawSetup, RangeDopplerParams
 
-SIGNAL_SEMANTIC_RANGEDOPPLER = "rangedoppler"
-ARRAY_SEMANTIC_RANGEDOPPLER_POWER_AGGREGATED_RAWCHANNELS = "rangedoppler_power_aggregated_rawchannels"
-ARRAY_SEMANTIC_RANGEDOPPLER_IQ_AGGREGATED_RAWCHANNELS = "rangedoppler_iq_aggregated_rawchannels"
-ARRAY_SEMANTIC_RADAR_TRXMASK = "radar_trx_mask"
+# parameter -> how it is read into the field of RangeDopplerParams with the same name
+PARAM_READERS = {
+    "FPS": as_float,
+    "FFTSize": as_int,
+    "RangeOffset": as_float,
+    "BinLength": as_float,
+    "NumFramesInPD": as_int,
+    "FramesBetweenPD": as_int,
+    "MaxBufferedFrames": as_int,
+    "GraphicsUpdateFreq": as_int,
+    "enableDCRemoval": as_bool,
+    "IsLive": as_bool,
+    "XLimVec": as_pair,
+    "YLimVec": as_pair,
+    "ZLimVec": as_pair,
+    "ModuleType": as_text,
+    "VideoFilePath": as_text,
+    "VideoSyncPath": as_text,
+    "VideoCameraDelay_ms": as_int,
+    # RadarSource parameters for the info box
+    "PulsePeriod": as_int,
+    "MframesPerPulse": as_int,
+    "PulsesPerIteration": as_int,
+    "TxPower": as_int,
+    "IterationsPerFrame": as_int,
+}
 
-DEFAULT_START_RANGE = 0.4  # meters
 
-class RangeDopplerPlotter:
+class RangeDopplerPlotter(PlotterNode):
+    plotter_name = "RangeDopplerPlotter"
+
     def __init__(self, *_):
-        self.initialized = False
-
-        self.plot_linear_scale = False
-
-        self.num_frames_in_pd = 0
-        self.frames_between_pd = 0
-        self.fps = 1
-        self.enable_dc_removal = False
-        self.num_saved_frames = -1
-
-        self.z_lim_vec = np.array([-70.0, 10.0])
+        self.params = RangeDopplerParams()
+        # TX entries and RX channels per aggregated frame, they size the shm blocks. The
+        # defaults (2 x 2) are for flows without them in RadarSource, for example X4.
+        self.num_tx_entries = 2
+        self.num_rx_channels_max = 2
 
     def set_parameters(self, context, params, sections):
         for section in sections:
             if section not in params:
                 continue
-            curr_sec = params[section]
+            sec = params[section]
+            read_params(self.params, sec, PARAM_READERS)
+            if "TxChannelSequence" in sec:
+                self.num_tx_entries = np.array(sec["TxChannelSequence"]).size
+            if "RxMaskSequence" in sec:
+                self.num_rx_channels_max = count_max_rx_channels(np.array(sec["RxMaskSequence"]).ravel())
 
-            if "FPS" in curr_sec:
-                self.fps = float(np.array(curr_sec["FPS"])[0])
-            if "FFTSize" in curr_sec:
-                self.fft_size = int(np.array(curr_sec["FFTSize"])[0])
-            if "ZLimVec" in curr_sec:
-                try:
-                    newzlim = np.array(curr_sec["ZLimVec"])
-                    if newzlim.size == 2:
-                        self.z_lim_vec = newzlim
-                except Exception as e:
-                    pass
-            if "RangeOffset" in curr_sec:
-                self.range_offset = float(np.array(curr_sec["RangeOffset"])[0])
-            if "BinLength" in curr_sec:
-                self.bin_length = float(np.array(curr_sec["BinLength"])[0])
-            if "Convert2Pwr" in curr_sec:
-                self.convert2pwr = np.array(curr_sec["Convert2Pwr"], dtype=bool)[0]
-            if "NumFramesInPD" in curr_sec:
-                self.num_frames_in_pd = int(np.array(curr_sec["NumFramesInPD"])[0])
-            if "MaxBufferedFrames" in curr_sec:
-                self.num_saved_frames = int(np.array(curr_sec["MaxBufferedFrames"])[0])
-            if "FramesBetweenPD" in curr_sec:
-                self.frames_between_pd = int(np.array(curr_sec["FramesBetweenPD"])[0])
-            if "enableDCRemoval" in curr_sec:
-                self.enable_dc_removal = np.array(curr_sec["enableDCRemoval"], dtype=bool)[0]
-            if "IsLive" in curr_sec:
-                self.is_live = np.array(curr_sec["IsLive"], dtype=bool)[0]
-            if "XLimVec" in curr_sec:
-                try:
-                    newxlim = np.array(curr_sec["XLimVec"])
-                    if newxlim.size == 2:
-                        self.x_lim_vec = newxlim
-                except Exception as e:
-                    pass
-            if "YLimVec" in curr_sec:
-                try:
-                    newylim = np.array(curr_sec["YLimVec"])
-                    if newylim.size == 2:
-                        self.y_lim_vec = newylim
-                except Exception as e:
-                    pass
+    def _has_range_params(self) -> bool:
+        return self.params.RangeOffset is not None and self.params.BinLength is not None
 
     def buildup(self):
+        # one power map of range x FFTSize per TX entry and RX channel. 30 blocks, so a
+        # playback loads fast.
+        block_size = rd_maps_shm_block_size(self.num_tx_entries * self.num_rx_channels_max, self.params.FFTSize)
+        self.start_plotter(block_size, 30, self.params if self._has_range_params() else None)
 
-        MAX_RANGE_BINS = 192
-        MAX_AGGREGATED_FRAMES = 4
-        BYTES_PER_FLOAT = 4
+    def plot_data(self, frame) -> RDRawPlotData:
+        signal = frame[SIGNAL_SEMANTIC_RANGEDOPPLER]
+        # (TX entry, RX channel, range, Doppler)
+        power = np.asarray(signal[ARRAY_SEMANTIC_RANGEDOPPLER_POWER_AGGREGATED_RAWCHANNELS])
+        trx_mask = np.asarray(signal[ARRAY_SEMANTIC_RADAR_TRXMASK])
+        num_tx, num_rx, num_range, num_doppler = power.shape
 
-        # + 50_000 to make sure theres space
-        self.shm_blocksize = self.fft_size * MAX_RANGE_BINS * MAX_AGGREGATED_FRAMES * BYTES_PER_FLOAT + 50_000
-        
-        self.shm_numblocks = 10 # a lot of blocks to speed up playback loading
-        self.convert2pwr = True
+        # dB of all maps in one new float32 array, the frame of the flow is not changed.
+        # 1e-16 keeps log(0) out.
+        db = power_to_db(power, 1e-16).astype(np.float32, copy=False)
+        # the maps by (TX number, RX channel), column 1 of the mask is the TX number
+        maps = {(int(trx_mask[tx, 1]), rx): db[tx, rx] for tx in range(num_tx) for rx in range(num_rx)}
 
-        # put verbose=False when released
-        self.sharedmem_sender = SharedMemSender(self.shm_blocksize, self.shm_numblocks, verbose=True)
-
-        closesig_file = tempfile.NamedTemporaryFile(prefix="x7_run_", delete=False)
-        self.close_path = closesig_file.name
-        closesig_file.close()
-
-        # start plotting process
-        worker_script = str(Path(__file__).resolve().parent / "x7plotting_proc_runner.py")
-        self.plotting_process = subprocess.Popen([
-            sys.executable,  # Use the same Python executable
-            worker_script,
-            self.sharedmem_sender.sharedmem.name,
-            f"{self.shm_blocksize}",
-            f"{self.shm_numblocks}",
-            self.close_path
-        ], stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
-
-        for line in self.plotting_process.stdout:
-            if line.strip() == "PLOTTING_PROCESS_READY":
-                break
-
-        param_dict = {
-            "fps" : self.fps,
-            "fft_size" : self.fft_size,
-            "range_offset" : self.range_offset,
-            "bin_length" : self.bin_length,
-            "convert2pwr" : self.convert2pwr,
-            "num_frames_in_pd" : self.num_frames_in_pd,
-            "frames_between_pd" : self.frames_between_pd,
-            "num_saved_frames" : self.num_saved_frames,
-            "enable_dc_removal" : self.enable_dc_removal,
-            "is_live" : self.is_live,
-            "default_start_range" : DEFAULT_START_RANGE
-        }
-
-        if hasattr(self, "z_lim_vec"):
-            if self.z_lim_vec.size == 2:
-                param_dict["z_lim_vec"] = self.z_lim_vec
-
-        if hasattr(self, "x_lim_vec"):
-            if self.x_lim_vec.size == 2:
-                param_dict["x_lim_vec"] = self.x_lim_vec
-
-        if hasattr(self, "y_lim_vec"):
-            if self.y_lim_vec.size == 2:
-                param_dict["y_lim_vec"] = self.y_lim_vec
-
-        self.send_data(param_dict)
-
-    def send_data(self, data):
-        max_wait = 2
-        now = time.time()
-        while not self.sharedmem_sender.send_data(data): # busy wait for max speed for huge playback files
-            if time.time() - now > max_wait:
-                print("Shared memory sender timed out, exiting process")
-                self.teardown()
-                return
-
-    def extract_rangedoppler_data(self, frame):
-
-        if self.convert2pwr:
-            self.current_data = np.asarray(
-                frame[SIGNAL_SEMANTIC_RANGEDOPPLER][ARRAY_SEMANTIC_RANGEDOPPLER_POWER_AGGREGATED_RAWCHANNELS]
-            )
-        else:
-            self.current_data = np.asarray(
-                frame[SIGNAL_SEMANTIC_RANGEDOPPLER][ARRAY_SEMANTIC_RANGEDOPPLER_IQ_AGGREGATED_RAWCHANNELS]
-            )
-
-        trx_mask = np.asarray(
-            frame[SIGNAL_SEMANTIC_RANGEDOPPLER][ARRAY_SEMANTIC_RADAR_TRXMASK]
+        p = self.params
+        setup = RDRawSetup(
+            num_tx_channels=num_tx,
+            num_rx_channels=num_rx,
+            num_bins_range=num_range,
+            num_bins_doppler=num_doppler,
+            fps=p.FPS,
+            fft_size=p.FFTSize,
+            range_offset=p.RangeOffset,
+            bin_length=p.BinLength,
+            zlim_vec=p.ZLimVec,
+            convert2pwr=True,
         )
-
-        self.num_tx_channels, self.num_rx_channels, self.num_bins_range, self.num_bins_doppler = self.current_data.shape
-
-        # prepare container for per (physical_tx, rx) power matrices
-        per_channel_data = {}
-
-        for tx_loop in range(self.num_tx_channels):
-            physical_tx = int(trx_mask[tx_loop, 1])  # already 0-based (assumption)
-
-            for rx in range(self.num_rx_channels):
-                rd_slice = self.current_data[tx_loop, rx, :, :]  # shape (range, doppler or doppler*2 for IQ)
-
-                if not self.convert2pwr:
-                    i_comp = rd_slice[:, 0::2]
-                    q_comp = rd_slice[:, 1::2]
-                    rd_slice = i_comp * i_comp + q_comp * q_comp
-                    if rx == 0 and tx_loop == 0:  # adjust doppler bins once
-                        self.num_bins_doppler = rd_slice.shape[1]
-
-                if not self.plot_linear_scale:
-                    rd_slice[rd_slice == 0] = 1e-16
-                    rd_slice = 10 * np.log10(rd_slice)
-
-                per_channel_data[(physical_tx, rx)] = rd_slice
-
-        # make setup info
-        rd_setup = RDRawSetup(
-            num_tx_channels  = self.num_tx_channels,
-            num_rx_channels  = self.num_rx_channels,
-            num_bins_range   = self.num_bins_range,
-            num_bins_doppler = self.num_bins_doppler,
-            fps              = self.fps,
-            fft_size         = self.fft_size,
-            range_offset     = self.range_offset,
-            bin_length       = self.bin_length,
-            zlim_vec         = self.z_lim_vec,
-            convert2pwr      = self.convert2pwr,
-        )
-
-        # make the full data struct
-        # no need to put in the setup info every single time, but compared to the size of the total data
-        # and total processing the info struct is insignificant
-        rd_plot_data = RDRawPlotData(
-            RDRawSetup=rd_setup,
-            rd_dict_data=per_channel_data,
-            trx_mask=trx_mask,
-            timestamp=frame.timestamp,
-            seq_num=frame.sequence_number
-        )
-
-        # Store for later use and return
-        self.rd_plot_data = rd_plot_data
-        return rd_plot_data
-
-    def teardown(self):
-        max_wait = 2
-        now = time.time()
-        while not self.sharedmem_sender.are_all_read():
-            time.sleep(0.1)
-            if time.time() - now > max_wait:
-                break
-
-        if os.path.exists(self.close_path):
-            os.remove(self.close_path)
-        self.sharedmem_sender.cleanup()
+        return RDRawPlotData(RDRawSetup=setup, rd_dict_data=maps, trx_mask=trx_mask,
+                             timestamp=frame.timestamp, seq_num=frame.sequence_number)
 
     def process(self, sf):
+        if self.plotter_closed():
+            return None, psf.ProcessResult.EndOfData
 
-        # Exit if plotting subprocess has closed
-        if self.plotting_process.poll() is not None:
-            return None, psf.ProcessResult.EndOfData
-        
-        if not self.sharedmem_sender.check_buff_exists():
-            return None, psf.ProcessResult.EndOfData
+        # without RangeOffset and BinLength in the parameters, the radar source publishes them
+        if not self._has_range_params():
+            bin_length, range_offset, _ = get_radar_statechanges_from_buff(sf)
+            if bin_length is not None and range_offset is not None:
+                self.params.RangeOffset = range_offset
+                self.params.BinLength = bin_length
+                self.send_data(self.params)
 
         for i in range(len(sf)):
             frame = sf[i]
-            self.extract_rangedoppler_data(frame)
-            self.send_data(self.rd_plot_data)
+            if frame is not None and SIGNAL_SEMANTIC_RANGEDOPPLER in frame:
+                self.send_data(self.plot_data(frame))
 
         return None, psf.ProcessResult.Continue

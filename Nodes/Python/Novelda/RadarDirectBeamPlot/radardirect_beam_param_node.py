@@ -1,10 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Vitalthings UWB AS
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import numpy as np
 
 import PySignalFlow as psf
 
-from Utils.semantics import *
+from NoveldaUtils.semantics import *
 
 class MultiRDParamNode:
     def __init__(self, *_):
@@ -46,8 +49,6 @@ class MultiRDParamNode:
 
         timestamp = sf[0].timestamp
         sequence_number = sf[0].sequence_number
-
-        print("Sending RadarDirect Beamforming parameters at timestamp ", timestamp)
 
         out = {
             "timestamp": timestamp,

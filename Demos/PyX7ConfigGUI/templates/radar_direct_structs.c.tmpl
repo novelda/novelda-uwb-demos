@@ -1,0 +1,16 @@
+radar_direct_trx_config_t trx_config = {
+    .tx_channel_sequence = (const uint16_t[]) { $tx_channel_sequence_c },
+    .tx_channel_sequence_length = $tx_channel_sequence_length,
+    .rx_mask_sequence = (const uint16_t[]) { $rx_mask_sequence_c },
+    .rx_mask_sequence_length = $rx_mask_sequence_length
+};
+
+radar_direct_x7_chip_config_t chip_config = {
+    .fps = ${fps}f,
+    .pulse_period = $pulse_period,
+    .mframes_per_pulse = $mframes_per_pulse,
+    .pulses_per_iteration = $pulses_per_iteration,
+    .iterations_per_frame = $iterations_per_frame,
+    .tx_power = $tx_power,
+    .interleaved_frames = $interleaved_frames
+};
