@@ -2,10 +2,16 @@
 
 ![New: SDK 1.0](https://img.shields.io/badge/NEW-SDK%201.0-brightgreen)
 
-> **Note:** SDK 1.0 is about to be released. 
+> **Note:** SDK 1.0 is released. 
 >
-> SDK 1.0 brings the Ultra-Low-Power Presence (ULPP) product, with low power consumption and a range of Application Presets, each with measured average power consumption metrics.
+> SDK 1.0 brings the Ultra-Low-Power Presence (ULPP) product, enabling battery powered presence detections with a range of predefined Application Presets, each with measured average power consumption metrics.
+> And if that isn't enough, we let you tweak almost everything. 
+> 
+> We have increased the number of supported platforms both for host and embedded devices.
 >
+> Setting up the demos is just one setup script. No more difficult configuration stages.
+> 
+> Use any python version from 3.12, 3.13, 3.14, 3.15
 > We will no longer require a login to the X7 documentation space. 
 
 This repository contains the Python code for running the Python demos that come with the Novelda X7 SDK.

@@ -57,6 +57,7 @@ RECORD_VIDEO: dict = json.loads(r"""
     "DeviceID" : "0",
     "FrameRate" : "0.0",
     "VideoCodec" : "\"mp4v\"",
+    "CameraDelay_ms" : "0",
     "ShowLiveVideo" : "true"
 }
 """)
