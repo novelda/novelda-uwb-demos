@@ -52,11 +52,8 @@ def apply_dark_theme(app):
         app.setPalette(pal)
 
 def set_novelda_icon(win: qw.QMainWindow):
-    icon_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \
-            / "Resources" / "Images" / "cropped-NOVELDA-icon-192x192.png"
-
-    icon = qg.QIcon(str(icon_fp))
-    win.setWindowIcon(icon)
+    from NoveldaUtils.ui_theme import ICON_FILE
+    win.setWindowIcon(qg.QIcon(str(ICON_FILE)))
 
 def set_novelda_logo(label: qw.QLabel):
     logo_img_fp = Path(__file__).resolve().parent.parent.parent.parent.parent / "Demos" \

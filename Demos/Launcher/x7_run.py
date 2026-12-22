@@ -8,9 +8,10 @@ script of the demo:
     x7-run path/to/preset.json
     x7-run path/to/recording_folder
 
-The demo is found like in the launcher: by the "Demo" key of the preset, or by the demo folder
-the preset is in. --demo gives the demo of a preset that has neither. Without the installed
-package, run this file with Python instead of x7-run.
+On Windows, use python -m x7_run instead of x7-run, because Smart App Control blocks the
+x7-run.exe that pip makes. The demo is found like in the launcher: by the "Demo" key of the
+preset, or by the demo folder the preset is in. --demo gives the demo of a preset that has
+neither. Without the installed package, run this file with Python instead of x7-run.
 """
 
 from __future__ import annotations

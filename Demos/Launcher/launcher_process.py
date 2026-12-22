@@ -30,8 +30,8 @@ LAST_OUTPUT_S = 0.5
 
 
 def python_for_demos() -> str:
-    """The Python of the launcher, but python.exe instead of pythonw.exe (x7-demos runs the
-    launcher with pythonw.exe), so the demo has the normal console streams."""
+    """The Python of the launcher, but python.exe instead of pythonw.exe (the shortcuts and
+    x7-demos run the launcher with pythonw.exe), so the demo has the normal console streams."""
     exe = Path(sys.executable)
     if exe.stem.lower() == "pythonw":
         console = exe.with_name("python" + exe.suffix)

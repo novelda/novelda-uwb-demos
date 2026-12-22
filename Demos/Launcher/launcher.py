@@ -1601,8 +1601,8 @@ class MainWindow(QMainWindow):
 
 class ErrorReporter(QObject):
     """Shows unexpected errors of the launcher, also from other threads, in the GUI thread:
-    in the Output tab when the window exists, else in a dialog. x7-demos runs without a
-    console, so an error would otherwise not be seen."""
+    in the Output tab when the window exists, else in a dialog. The shortcuts and x7-demos start
+    the launcher with pythonw.exe, without a console, so an error would otherwise not be seen."""
 
     error = Signal(str)
 
