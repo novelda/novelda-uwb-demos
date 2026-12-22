@@ -11,7 +11,8 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication, QLabel
 
 IMAGES_DIR = Path(__file__).resolve().parents[4] / "Demos" / "Resources" / "Images"
-ICON_FILE = IMAGES_DIR / "cropped-NOVELDA-icon-192x192.png"
+# the window icon, also the icon of the shortcuts that the setup script makes on Windows
+ICON_FILE = IMAGES_DIR / "x7_demos_icon.ico"
 LOGO_FILE = IMAGES_DIR / "Novelda_logo_hvit_150dpi.png"
 
 BG = "#272B31"

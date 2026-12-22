@@ -8,9 +8,11 @@
 # so no PYTHONPATH is needed and a script in any folder can import a callback demo, for example
 # "from ulpp_demo import ULPPCallback". It also adds three commands: x7-demos starts the demo
 # launcher, x7-run runs a demo with a preset, and x7-config starts the X7 Configurator, which
-# calculates the radar settings of a preset. The code stays in the repo, so changes and a git pull
-# take effect without a new install. The SignalFlow SDK is not part of the package, its folder is
-# set in local_settings.json (see https://dev.novelda.com/X7).
+# calculates the radar settings of a preset. On Windows, pip makes these commands as .exe files
+# that are not signed, and Smart App Control blocks them, so start them with Python there:
+# python -m launcher, python -m x7_run and python -m x7config_window. The code stays in the repo,
+# so changes and a git pull take effect without a new install. The SignalFlow SDK is not part of
+# the package, its folder is set in local_settings.json (see https://dev.novelda.com/X7).
 
 [build-system]
 requires = ["hatchling>=1.26"]
@@ -18,7 +20,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "novelda-x7-demos"
-version = "1.0.0"
+# The version of this release of the demos, which is tagged v<version>. The setup that comes with
+# the SignalFlow SDK installs the newest release of the major version the SDK is made for.
+version = "1.0.3"
 description = "Novelda X7 radar demos"
 requires-python = ">=3.12,<3.16"
 # PySide6-Essentials and PySide6-Addons instead of PySide6, which also installs Qt WebEngine and
